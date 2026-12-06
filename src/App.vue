@@ -18,12 +18,15 @@ import {
   validateGraph,
   type GraphDocument,
   type GraphNode,
+  type JsonValue,
 } from "./graph-v2";
 import {
   buildExecutionPlanRequest,
   type ExecutePlanNodeResult,
   type ExecutePlanResponse,
 } from "./runtime/execute-plan.ts";
+import { RustWasmBackend, selectStaleDatasets } from "./runtime/rust-backend.ts";
+import type { RuntimeDatasetRef } from "./runtime/contracts.ts";
 import { inputFieldsForNode, outputFieldsForNode } from "./runtime/schema-state.ts";
 import {
   createUiFilterGroup,
@@ -131,7 +134,18 @@ interface InspectorPane {
   language: string;
   emptyMessage: string;
   itemCount?: number;
+  truncated?: boolean;
+  /** How many rows the pane is currently showing, for the truncation badge. */
+  shownCount?: number;
+  /** Node whose retained dataset can be loaded beyond the inline preview. */
+  expandNodeId?: string;
   error?: string;
+}
+
+interface ExpandedPreview {
+  items: JsonValue[];
+  totalItems: number;
+  truncated: boolean;
 }
 
 const SAMPLE_JSON = `{
@@ -328,6 +342,8 @@ const pipelineTitle = ref(initialPipeline.title ?? "Обработка мага�
 const analyses = reactive<Record<string, AnalyzeSuccess | undefined>>({});
 const executionResults = reactive<Record<string, ExecutePlanNodeResult | undefined>>({});
 const executionResponse = ref<ExecutePlanResponse | null>(null);
+const expandedPreviews = reactive<Record<string, ExpandedPreview | undefined>>({});
+const expandingNodes = reactive<Record<string, boolean>>({});
 const board = ref<HTMLElement | null>(null);
 const surface = ref<HTMLCanvasElement | null>(null);
 const panX = ref(0);
@@ -350,6 +366,8 @@ const pipelineFileInput = ref<HTMLInputElement | null>(null);
 const theme = ref<Theme>("light");
 
 let client: JsonEngineClient | null = null;
+let runtimeBackend: RustWasmBackend | null = null;
+let retainedDatasets: RuntimeDatasetRef[] = [];
 let renderer: FlowSurfaceRenderer | null = null;
 let resizeObserver: ResizeObserver | null = null;
 let renderFrame = 0;
@@ -449,13 +467,8 @@ function nodeById(id: string) {
 
 const inspectedNode = computed(() => nodeById(inspectedNodeId.value));
 
-function previewContent(result: ExecutePlanNodeResult | undefined) {
-  return result ? JSON.stringify(result.preview, null, 2) : "";
-}
-
-function listPreviewContent(result: ExecutePlanNodeResult | undefined) {
-  if (!result) return "";
-  return result.preview.flatMap((item) => {
+function listPreviewContent(items: readonly JsonValue[]) {
+  return items.flatMap((item) => {
     if (typeof item === "string") return [item];
     if (typeof item !== "object" || item === null || Array.isArray(item)) return [];
     const value = (item as Readonly<Record<string, unknown>>).value;
@@ -463,10 +476,71 @@ function listPreviewContent(result: ExecutePlanNodeResult | undefined) {
   }).join("\n");
 }
 
+function previewItemsFor(nodeId: string | undefined, result: ExecutePlanNodeResult | undefined): readonly JsonValue[] {
+  const expanded = nodeId ? expandedPreviews[nodeId] : undefined;
+  return expanded?.items ?? result?.preview ?? [];
+}
+
 function resultContentForNode(node: FlowNode | undefined, result: ExecutePlanNodeResult | undefined) {
+  if (!result) return "";
+  const items = previewItemsFor(node?.id, result);
   return node?.kind === "source" && node.sourceFormat === "list"
-    ? listPreviewContent(result)
-    : previewContent(result);
+    ? listPreviewContent(items)
+    : JSON.stringify(items, null, 2);
+}
+
+function paneTruncationFor(nodeId: string | undefined, result: ExecutePlanNodeResult | undefined) {
+  const expanded = nodeId ? expandedPreviews[nodeId] : undefined;
+  return {
+    truncated: expanded ? expanded.truncated : result?.preview_truncated,
+    shownCount: expanded?.items.length ?? result?.preview.length,
+  };
+}
+
+function expandableNodeId(nodeId: string | undefined): string | undefined {
+  if (!nodeId || expandedPreviews[nodeId]) return undefined;
+  const result = executionResults[nodeId];
+  return result?.ok && result.dataset && result.preview_truncated ? nodeId : undefined;
+}
+
+const FULL_PREVIEW_LIMIT = 1000;
+
+/**
+ * Frees datasets the finished run stopped referencing. Releasing after the run
+ * keeps content-addressed ids that both runs produce alive; datasets from a run
+ * superseded mid-flight are reclaimed by the backend's own LRU instead.
+ */
+function releaseStaleDatasets(nextRefs: readonly RuntimeDatasetRef[]) {
+  const stale = selectStaleDatasets(retainedDatasets, nextRefs);
+  retainedDatasets = [...nextRefs];
+  if (!stale.length || !runtimeBackend) return;
+  // A failed release only delays reclamation to the LRU, so it stays silent.
+  void runtimeBackend.release(stale).catch(() => {});
+}
+
+function datasetRefsFrom(response: ExecutePlanResponse): RuntimeDatasetRef[] {
+  if (!runtimeBackend) return [];
+  const backend = runtimeBackend;
+  return Object.values(response.nodes).flatMap((result) =>
+    result.ok && result.dataset ? [backend.datasetRef(result.dataset)] : []);
+}
+
+async function expandNodePreview(nodeId: string) {
+  const dataset = executionResults[nodeId]?.dataset;
+  if (!dataset || !runtimeBackend || expandingNodes[nodeId]) return;
+  expandingNodes[nodeId] = true;
+  try {
+    const sample = await runtimeBackend.preview(runtimeBackend.datasetRef(dataset), FULL_PREVIEW_LIMIT);
+    expandedPreviews[nodeId] = {
+      items: [...sample.items],
+      totalItems: sample.totalItems,
+      truncated: sample.truncated,
+    };
+  } catch (error) {
+    setNotice(error instanceof Error ? error.message : "Не удалось загрузить полные данные");
+  } finally {
+    delete expandingNodes[nodeId];
+  }
 }
 
 function resultError(result: ExecutePlanNodeResult | undefined) {
@@ -478,6 +552,7 @@ function resultError(result: ExecutePlanNodeResult | undefined) {
 function clearExecutionResults() {
   executionResponse.value = null;
   for (const nodeId of Object.keys(executionResults)) delete executionResults[nodeId];
+  for (const nodeId of Object.keys(expandedPreviews)) delete expandedPreviews[nodeId];
 }
 
 function inspectorInputFor(node: FlowNode): InspectorPane {
@@ -501,6 +576,7 @@ function inspectorInputFor(node: FlowNode): InspectorPane {
   const upstreamResult = executionResults[edge.from];
   const upstreamNode = nodeById(edge.from);
   const ownResult = executionResults[node.id];
+  const truncation = paneTruncationFor(upstreamNode?.id, upstreamResult);
   return {
     content: upstreamResult?.ok ? resultContentForNode(upstreamNode, upstreamResult) : "",
     language: upstreamNode?.kind === "source" && upstreamNode.sourceFormat === "list" ? "list" : "json",
@@ -508,6 +584,8 @@ function inspectorInputFor(node: FlowNode): InspectorPane {
       ? "На входе нет строк"
       : isRunning.value ? "Вычисляю вход…" : "Запустите граф, чтобы увидеть вход",
     itemCount: ownResult?.stats.input_items ?? upstreamResult?.stats.output_items,
+    ...truncation,
+    expandNodeId: expandableNodeId(upstreamNode?.id),
     error: resultError(upstreamResult),
   };
 }
@@ -534,6 +612,8 @@ function inspectorOutputFor(node: FlowNode): InspectorPane {
       ? "На выходе нет строк"
       : isRunning.value ? "Вычисляю результат…" : "Запустите граф, чтобы увидеть результат",
     itemCount: result?.stats.output_items,
+    ...paneTruncationFor(node.id, result),
+    expandNodeId: expandableNodeId(node.id),
     error,
   };
 }
@@ -1567,7 +1647,7 @@ function applyPlanNodeResult(node: FlowNode, result: ExecutePlanNodeResult | und
     node.error = "";
   } else if (node.kind === "fields" || node.kind === "condition" || node.kind === "source") {
     node.preview = node.kind === "source" && node.sourceFormat === "list"
-      ? listPreviewContent(result)
+      ? listPreviewContent(result.preview)
       : JSON.stringify(result.preview, null, 2);
     node.previewStats = planStats(result);
     node.previewError = "";
@@ -1577,7 +1657,7 @@ function applyPlanNodeResult(node: FlowNode, result: ExecutePlanNodeResult | und
 }
 
 async function executeGraph() {
-  if (!client) return;
+  if (!client || !runtimeBackend) return;
   const token = ++executionToken;
   const startedAt = performance.now();
   clearExecutionResults();
@@ -1648,7 +1728,10 @@ async function executeGraph() {
         node.previewError = "Подключите источник данных";
       }
     }
-    if (!activeNodes.length) return;
+    if (!activeNodes.length) {
+      releaseStaleDatasets([]);
+      return;
+    }
 
     const legacyNodes = activeNodes.map((node) => {
       if (node.kind !== "source") return node;
@@ -1662,7 +1745,7 @@ async function executeGraph() {
     const request = buildExecutionPlanRequest(toGraphV2(activeNodes, activeEdges), {
       legacyNodes,
     });
-    const reply = await client.request<ExecutePlanResponse>(request);
+    const reply = await runtimeBackend.run(request);
     if (token !== executionToken) return;
     engineVersion.value = reply.engineVersion;
     executionResponse.value = reply.response;
@@ -1675,8 +1758,10 @@ async function executeGraph() {
       executionResults[node.id] = result;
       applyPlanNodeResult(node, result, reply.response.sink_outputs[node.id]);
     }
+    releaseStaleDatasets(datasetRefsFrom(reply.response));
   } catch (error) {
     setNotice(error instanceof Error ? error.message : "Не удалось выполнить граф");
+    if (token === executionToken) releaseStaleDatasets([]);
   } finally {
     if (token === executionToken) {
       isRunning.value = false;
@@ -1737,6 +1822,7 @@ onMounted(async () => {
     ? savedTheme
     : window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
   client = new JsonEngineClient();
+  runtimeBackend = new RustWasmBackend(client);
   if (surface.value) {
     renderer = new FlowSurfaceRenderer(surface.value);
     gpuMode.value = await renderer.init();
@@ -2288,6 +2374,14 @@ onBeforeUnmount(() => {
               </div>
               <div class="node-inspector-badges">
                 <small v-if="inspectorInput.itemCount !== undefined">{{ inspectorInput.itemCount }} строк</small>
+                <small v-if="inspectorInput.truncated" class="is-truncated">первые {{ inspectorInput.shownCount ?? 50 }}</small>
+                <button
+                  v-if="inspectorInput.expandNodeId"
+                  type="button"
+                  class="node-inspector-expand"
+                  :disabled="expandingNodes[inspectorInput.expandNodeId]"
+                  @click="expandNodePreview(inspectorInput.expandNodeId)"
+                >{{ expandingNodes[inspectorInput.expandNodeId] ? "Загружаю…" : "Показать больше" }}</button>
               </div>
             </div>
             <JsonCodeEditor
@@ -2312,6 +2406,14 @@ onBeforeUnmount(() => {
               </div>
               <div class="node-inspector-badges">
                 <small v-if="inspectorOutput.itemCount !== undefined">{{ inspectorOutput.itemCount }} строк</small>
+                <small v-if="inspectorOutput.truncated" class="is-truncated">первые {{ inspectorOutput.shownCount ?? 50 }}</small>
+                <button
+                  v-if="inspectorOutput.expandNodeId"
+                  type="button"
+                  class="node-inspector-expand"
+                  :disabled="expandingNodes[inspectorOutput.expandNodeId]"
+                  @click="expandNodePreview(inspectorOutput.expandNodeId)"
+                >{{ expandingNodes[inspectorOutput.expandNodeId] ? "Загружаю…" : "Показать больше" }}</button>
               </div>
             </div>
             <JsonCodeEditor

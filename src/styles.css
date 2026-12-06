@@ -2021,6 +2021,31 @@ textarea.node-result-output,
   white-space: nowrap;
 }
 
+.node-inspector-badges small.is-truncated {
+  color: #e5b67f;
+  background: rgba(208, 106, 53, 0.18);
+}
+
+.node-inspector-expand {
+  padding: 3px 7px;
+  border: 1px solid rgba(21, 146, 136, 0.45);
+  border-radius: 999px;
+  color: #78cbbb;
+  background: transparent;
+  font: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.node-inspector-expand:hover:not(:disabled) {
+  background: rgba(21, 146, 136, 0.16);
+}
+
+.node-inspector-expand:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
 .json-code-editor.node-inspector-code {
   height: 100%;
   min-height: 0;
