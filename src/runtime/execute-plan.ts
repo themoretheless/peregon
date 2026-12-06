@@ -161,11 +161,20 @@ export interface ExecutePlanValueVectorSchema {
 
 export type ExecutePlanDataSchema = ExecutePlanRecordSchema | ExecutePlanValueVectorSchema;
 
+/** Wire-shape dataset reference; the session/backend identity is added client-side. */
+export interface ExecutePlanDatasetRef {
+  readonly dataset_id: string;
+  readonly kind: string;
+  readonly content_hash: string;
+}
+
 export interface ExecutePlanNodeResult {
   readonly ok: boolean;
   readonly cached: boolean;
   readonly preview: readonly JsonValue[];
   readonly preview_truncated: boolean;
+  /** Present when the full node output is retained in the backend dataset store. */
+  readonly dataset?: ExecutePlanDatasetRef | null;
   /** @deprecated Compatibility alias for output_schema during the transition. */
   readonly schema: ExecutePlanDataSchema | null;
   /** Schema read from this node's direct input binding. */
@@ -356,8 +365,13 @@ const sinkConfig = (
   };
 };
 
+// «Без лимита» для wasm32: usize там 32-битный, поэтому максимум — u32::MAX.
+const UNLIMITED_PREVIEW = 0xffff_ffff;
+
 const clampPreviewLimit = (value: number | undefined): number =>
-  Number.isFinite(value) ? Math.max(0, Math.min(100, Math.trunc(value as number))) : 50;
+  Number.isFinite(value)
+    ? Math.max(0, Math.min(UNLIMITED_PREVIEW, Math.trunc(value as number)))
+    : UNLIMITED_PREVIEW;
 
 /**
  * Compiles a validated Graph v2 snapshot into the stable snake_case wire shape
