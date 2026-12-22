@@ -28,6 +28,7 @@ import {
   type ExecutePlanResponse,
 } from "./runtime/execute-plan.ts";
 import { listPreviewContent, previewContent } from "./runtime/preview-content.ts";
+import { createSnapshotWriter } from "./pipeline/storage.ts";
 import { RustWasmBackend, selectStaleDatasets } from "./runtime/rust-backend.ts";
 import type { RuntimeDatasetRef } from "./runtime/contracts.ts";
 import { inputFieldsForNode, outputFieldsForNode } from "./runtime/schema-state.ts";
@@ -1265,6 +1266,12 @@ function createPipelineV2(): PipelineFileV2 {
   };
 }
 
+const snapshotWriter = createSnapshotWriter(
+  () => localStorage,
+  PIPELINE_STORAGE_KEY,
+  () => setNotice("Автосохранение не удалось, последние изменения сохраните в файл"),
+);
+
 function persistCurrentPipeline() {
   if (typeof window === "undefined") return;
   const snapshot = {
@@ -1274,11 +1281,7 @@ function persistCurrentPipeline() {
     nodes: nodes.value.map(sanitizePersistedNode),
     edges: edges.value,
   };
-  try {
-    localStorage.setItem(PIPELINE_STORAGE_KEY, JSON.stringify(snapshot));
-  } catch {
-    clearPersistedPipeline();
-  }
+  snapshotWriter.save(snapshot);
 }
 
 function isValidStoredPipeline(value: unknown): value is LoadedPipeline {
