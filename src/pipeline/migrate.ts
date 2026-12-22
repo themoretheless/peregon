@@ -168,7 +168,6 @@ const normalizedConfig = (
     return {
       ...titled,
       fields: stringList(config.fields ?? config.selectedFields),
-      // Retained temporarily so v1 array selection can be promoted to its source below.
       ...(typeof config.selectedPath === "string" ? { selectedPath: config.selectedPath.slice(0, 2_000) } : {}),
     };
   }
@@ -276,13 +275,10 @@ const promoteLegacyArrayPaths = (
     }
   }
   return nodes.map((node) => {
-    const { selectedPath: _selectedPath, ...withoutLegacyPath } = node.config;
-    if (!node.type.startsWith("source.")) return { ...node, config: withoutLegacyPath };
     const paths = pathsBySource.get(node.id);
     if (!paths?.size || typeof node.config.arrayPath === "string" && node.config.arrayPath) return node;
-    if (paths.size > 1) {
-      throw new PipelineMigrationError("Один источник использует несколько разных путей массива", `$.graph.nodes.${node.id}`);
-    }
+    // Each projection keeps its own path, so the source records the first one
+    // for readers that know a single array per source.
     return { ...node, config: { ...node.config, arrayPath: [...paths][0] } };
   });
 };
