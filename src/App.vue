@@ -6,6 +6,8 @@ import {
   onMounted,
   reactive,
   ref,
+  shallowReactive,
+  shallowRef,
   watch,
 } from "vue";
 import { JsonEngineClient } from "./engine/client";
@@ -25,6 +27,7 @@ import {
   type ExecutePlanNodeResult,
   type ExecutePlanResponse,
 } from "./runtime/execute-plan.ts";
+import { listPreviewContent, previewContent } from "./runtime/preview-content.ts";
 import { RustWasmBackend, selectStaleDatasets } from "./runtime/rust-backend.ts";
 import type { RuntimeDatasetRef } from "./runtime/contracts.ts";
 import { inputFieldsForNode, outputFieldsForNode } from "./runtime/schema-state.ts";
@@ -348,9 +351,12 @@ const edges = ref<FlowEdge[]>(initialPipeline.edges);
 const pipelineTitle = ref(initialPipeline.title ?? "Обработка магазинов");
 
 const analyses = reactive<Record<string, AnalyzeSuccess | undefined>>({});
-const executionResults = reactive<Record<string, ExecutePlanNodeResult | undefined>>({});
-const executionResponse = ref<ExecutePlanResponse | null>(null);
-const expandedPreviews = reactive<Record<string, ExpandedPreview | undefined>>({});
+// Results are replaced whole, never patched in place, and now carry every row
+// of a preview. Keeping them shallow means reading one does not proxy the rows
+// and does not register a dependency per field walked while serializing.
+const executionResults = shallowReactive<Record<string, ExecutePlanNodeResult | undefined>>({});
+const executionResponse = shallowRef<ExecutePlanResponse | null>(null);
+const expandedPreviews = shallowReactive<Record<string, ExpandedPreview | undefined>>({});
 const expandingNodes = reactive<Record<string, boolean>>({});
 const board = ref<HTMLElement | null>(null);
 const surface = ref<HTMLCanvasElement | null>(null);
@@ -475,15 +481,6 @@ function nodeById(id: string) {
 
 const inspectedNode = computed(() => nodeById(inspectedNodeId.value));
 
-function listPreviewContent(items: readonly JsonValue[]) {
-  return items.flatMap((item) => {
-    if (typeof item === "string") return [item];
-    if (typeof item !== "object" || item === null || Array.isArray(item)) return [];
-    const value = (item as Readonly<Record<string, unknown>>).value;
-    return typeof value === "string" ? [value] : [];
-  }).join("\n");
-}
-
 function previewItemsFor(nodeId: string | undefined, result: ExecutePlanNodeResult | undefined): readonly JsonValue[] {
   const expanded = nodeId ? expandedPreviews[nodeId] : undefined;
   return expanded?.items ?? result?.preview ?? [];
@@ -491,10 +488,10 @@ function previewItemsFor(nodeId: string | undefined, result: ExecutePlanNodeResu
 
 function resultContentForNode(node: FlowNode | undefined, result: ExecutePlanNodeResult | undefined) {
   if (!result) return "";
-  const items = previewItemsFor(node?.id, result);
+  const rows = { preview: previewItemsFor(node?.id, result) };
   return node?.kind === "source" && node.sourceFormat === "list"
-    ? listPreviewContent(items)
-    : JSON.stringify(items, null, 2);
+    ? listPreviewContent(rows)
+    : previewContent(rows);
 }
 
 function paneTruncationFor(nodeId: string | undefined, result: ExecutePlanNodeResult | undefined) {
@@ -1656,8 +1653,8 @@ function applyPlanNodeResult(node: FlowNode, result: ExecutePlanNodeResult | und
     node.error = "";
   } else if (node.kind === "fields" || node.kind === "condition" || node.kind === "source") {
     node.preview = node.kind === "source" && node.sourceFormat === "list"
-      ? listPreviewContent(result.preview)
-      : JSON.stringify(result.preview, null, 2);
+      ? listPreviewContent(result)
+      : previewContent(result);
     node.previewStats = planStats(result);
     node.previewError = "";
   } else {
