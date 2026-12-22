@@ -8,6 +8,7 @@
 use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
+use std::rc::Rc;
 
 pub(crate) const DEFAULT_PREVIEW_LIMIT: usize = 50;
 pub(crate) const MAX_PREVIEW_LIMIT: usize = 1000;
@@ -17,7 +18,7 @@ const MAX_TOTAL_DATASET_BYTES: usize = 24 * 1024 * 1024;
 
 struct StoredDataset {
     kind: &'static str,
-    items: Vec<Value>,
+    items: Rc<[Value]>,
     content_hash: String,
     approximate_bytes: usize,
 }
@@ -65,8 +66,8 @@ fn evict_until_fits(store: &mut DatasetStore, incoming_bytes: usize) {
 /// Registers node output data and returns its `{dataset_id, kind, content_hash}`
 /// reference, or `None` when the payload cannot be stored (serialization failure
 /// or an oversized dataset). A missing reference only disables on-demand preview.
-pub(crate) fn register(kind: &'static str, items: &[Value]) -> Option<Value> {
-    let serialized = serde_json::to_vec(items).ok()?;
+pub(crate) fn register(kind: &'static str, items: &Rc<[Value]>) -> Option<Value> {
+    let serialized = serde_json::to_vec(&items[..]).ok()?;
     let approximate_bytes = serialized.len();
     if approximate_bytes > MAX_SINGLE_DATASET_BYTES {
         return None;
@@ -92,7 +93,7 @@ pub(crate) fn register(kind: &'static str, items: &[Value]) -> Option<Value> {
             dataset_id.clone(),
             StoredDataset {
                 kind,
-                items: items.to_vec(),
+                items: Rc::clone(items),
                 content_hash,
                 approximate_bytes,
             },
@@ -177,7 +178,7 @@ pub(crate) fn clear() {
 mod tests {
     use super::*;
 
-    fn rows(count: usize) -> Vec<Value> {
+    fn rows(count: usize) -> Rc<[Value]> {
         (0..count).map(|index| json!({"id": index})).collect()
     }
 
@@ -216,7 +217,7 @@ mod tests {
         clear();
         let mut ids = Vec::new();
         for index in 0..=MAX_DATASET_ENTRIES {
-            let reference = register("records", &[json!({"unique": index})]).unwrap();
+            let reference = register("records", &Rc::from([json!({"unique": index})])).unwrap();
             ids.push(reference["dataset_id"].as_str().unwrap().to_owned());
         }
         assert_eq!(preview(&ids[0], None)["ok"], false);
@@ -226,15 +227,15 @@ mod tests {
     #[test]
     fn retain_reports_residency_and_protects_from_eviction() {
         clear();
-        let kept = register("records", &[json!({"unique": "kept"})]).unwrap();
+        let kept = register("records", &Rc::from([json!({"unique": "kept"})])).unwrap();
         let kept_id = kept["dataset_id"].as_str().unwrap().to_owned();
-        let doomed = register("records", &[json!({"unique": "doomed"})]).unwrap();
+        let doomed = register("records", &Rc::from([json!({"unique": "doomed"})])).unwrap();
         let doomed_id = doomed["dataset_id"].as_str().unwrap().to_owned();
 
         // Every later insert re-touches `kept`, so `doomed` becomes the oldest entry.
         for index in 0..MAX_DATASET_ENTRIES {
             assert!(retain(&kept_id));
-            register("records", &[json!({"filler": index})]).unwrap();
+            register("records", &Rc::from([json!({"filler": index})])).unwrap();
         }
         assert!(retain(&kept_id));
         assert!(!retain(&doomed_id));
@@ -244,7 +245,7 @@ mod tests {
     #[test]
     fn oversized_dataset_is_not_registered() {
         clear();
-        let oversized = vec![json!({"payload": "x".repeat(MAX_SINGLE_DATASET_BYTES + 1)})];
+        let oversized = Rc::from([json!({"payload": "x".repeat(MAX_SINGLE_DATASET_BYTES + 1)})]);
         assert!(register("records", &oversized).is_none());
     }
 

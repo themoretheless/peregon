@@ -8,6 +8,7 @@ use serde_json::{json, Map, Value};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 // План без preview_limit отдаёт превью целиком, как и план от клиента.
 const DEFAULT_PREVIEW_LIMIT: usize = usize::MAX;
@@ -207,9 +208,13 @@ fn default_value_template() -> String {
     "{value}".to_owned()
 }
 
+/// Rows are immutable once a step has produced them, so the next step, the plan
+/// cache and the dataset store share one allocation instead of copying it.
+type Rows = Rc<[Value]>;
+
 #[derive(Clone)]
 struct NodeState {
-    data: Option<Vec<Value>>,
+    data: Option<Rows>,
     schema: Option<Value>,
 }
 
@@ -351,7 +356,7 @@ pub(crate) fn execute(plan: ExecutionPlan) -> Value {
 #[derive(Clone)]
 struct StepOutcome {
     ok: bool,
-    data: Option<Vec<Value>>,
+    data: Option<Rows>,
     schema: Option<Value>,
     response: Value,
     diagnostics: Vec<Value>,
@@ -405,7 +410,7 @@ fn set_duration(response: &mut Value, duration_ms: f64) {
 /// independently of the plan cache, so a still-resident dataset is only
 /// touched, and an evicted one is registered again from the retained data.
 fn refresh_dataset(outcome: &mut StepOutcome) {
-    let Some(data) = outcome.data.as_deref() else {
+    let Some(data) = outcome.data.as_ref() else {
         return;
     };
     let resident = outcome
@@ -423,7 +428,7 @@ fn refresh_dataset(outcome: &mut StepOutcome) {
     }
 }
 
-fn json_bytes<T: Serialize>(value: &T) -> usize {
+fn json_bytes<T: Serialize + ?Sized>(value: &T) -> usize {
     serde_json::to_vec(value).map(|bytes| bytes.len()).unwrap_or(0)
 }
 
@@ -442,7 +447,7 @@ fn approximate_outcome_bytes(outcome: &StepOutcome) -> usize {
     };
 
     response_bytes
-        + outcome.data.as_ref().map(json_bytes).unwrap_or(0)
+        + outcome.data.as_deref().map(json_bytes).unwrap_or(0)
         + outcome.sink_output.as_ref().map(String::len).unwrap_or(0)
 }
 
@@ -501,7 +506,7 @@ fn with_parent<F>(
     run: F,
 ) -> StepOutcome
 where
-    F: FnOnce(&[Value], &Value) -> StepOutcome,
+    F: FnOnce(&Rows, &Value) -> StepOutcome,
 {
     let Some(input) = input else {
         return failed(
@@ -518,7 +523,7 @@ where
             "Родительский узел отсутствует или расположен позже в плане",
         );
     };
-    let Some(data) = parent.data.as_deref() else {
+    let Some(data) = parent.data.as_ref() else {
         return failed(
             node_id,
             "upstream_failed",
@@ -536,7 +541,7 @@ where
 }
 
 fn execute_source(node_id: &str, config: &SourceConfig, preview_limit: usize) -> StepOutcome {
-    let parsed = match parse_input(&config.data, config.format, &config.csv_delimiter) {
+    let mut parsed = match parse_input(&config.data, config.format, &config.csv_delimiter) {
         Ok(value) => value,
         Err(problem) => {
             return failed(
@@ -550,9 +555,9 @@ fn execute_source(node_id: &str, config: &SourceConfig, preview_limit: usize) ->
         }
     };
     let selected = if config.path.is_empty() {
-        &parsed
+        &mut parsed
     } else {
-        match parsed.pointer(&config.path) {
+        match parsed.pointer_mut(&config.path) {
             Some(value) => value,
             None => {
                 return failed(
@@ -570,13 +575,15 @@ fn execute_source(node_id: &str, config: &SourceConfig, preview_limit: usize) ->
             "Источник должен возвращать массив записей",
         );
     };
-    let output_schema = schema(items);
+    let items = std::mem::take(items);
+    let output_schema = schema(&items);
+    let item_count = items.len();
     success(
-        items.clone(),
+        items.into(),
         None,
         Some(output_schema),
         preview_limit,
-        json!({"input_items": 0, "output_items": items.len(), "filtered_out": 0, "skipped_items": 0}),
+        json!({"input_items": 0, "output_items": item_count, "filtered_out": 0, "skipped_items": 0}),
         None,
     )
 }
@@ -589,12 +596,12 @@ fn execute_filter(
     preview_limit: usize,
 ) -> StepOutcome {
     let available = schema_field_set(input_schema);
+    let mut compiled = None;
     if let Some(expression) = &config.expression {
         let mut nodes = 0usize;
-        if let Err(problem) =
-            validate_expression(expression, &available, "config.expression", 1, &mut nodes)
-        {
-            return failed_expression(node_id, problem, input_schema.clone());
+        match compile_expression(expression, &available, "config.expression", 1, &mut nodes) {
+            Ok(expression) => compiled = Some(expression),
+            Err(problem) => return failed_expression(node_id, problem, input_schema.clone()),
         }
     } else {
         let missing: Vec<&str> = config
@@ -620,7 +627,13 @@ fn execute_filter(
     let mut filtered_out = 0usize;
     let skipped_items = 0usize;
     for item in input {
-        if config.matches(item) {
+        let matched = match &compiled {
+            Some(expression) => expression.matches(item),
+            None => item
+                .as_object()
+                .is_some_and(|object| matches_filters(object, &config.filters, config.filter_mode)),
+        };
+        if matched {
             output.push(item.clone());
         } else {
             filtered_out += 1;
@@ -633,7 +646,7 @@ fn execute_filter(
         "skipped_items": skipped_items,
     });
     success(
-        output,
+        output.into(),
         Some(input_schema.clone()),
         Some(input_schema.clone()),
         preview_limit,
@@ -648,13 +661,29 @@ struct ExpressionProblem {
     path: String,
 }
 
-fn validate_expression(
-    expression: &FilterExpression,
+/// A validated expression whose paths are already parsed, so checking a row does
+/// not parse them again.
+enum CompiledExpression<'a> {
+    Condition {
+        path: Vec<FilterPathSegment>,
+        quantifier: FilterQuantifier,
+        operator: FilterOperator,
+        expected: &'a str,
+    },
+    Group {
+        operator: FilterGroupOperator,
+        children: Vec<CompiledExpression<'a>>,
+    },
+    Not(Box<CompiledExpression<'a>>),
+}
+
+fn compile_expression<'a>(
+    expression: &'a FilterExpression,
     available: &HashSet<&str>,
     path: &str,
     depth: usize,
     nodes: &mut usize,
-) -> Result<(), ExpressionProblem> {
+) -> Result<CompiledExpression<'a>, ExpressionProblem> {
     if depth > MAX_EXPRESSION_DEPTH {
         return Err(ExpressionProblem {
             code: "expression_too_deep",
@@ -674,7 +703,12 @@ fn validate_expression(
     }
 
     match expression {
-        FilterExpression::Condition { field, .. } => {
+        FilterExpression::Condition {
+            field,
+            quantifier,
+            operator,
+            value,
+        } => {
             let segments = parse_filter_path(field).map_err(|message| ExpressionProblem {
                 code: "invalid_filter_path",
                 message,
@@ -692,8 +726,14 @@ fn validate_expression(
                     path: format!("{path}.field"),
                 });
             }
+            Ok(CompiledExpression::Condition {
+                path: segments,
+                quantifier: *quantifier,
+                operator: *operator,
+                expected: value,
+            })
         }
-        FilterExpression::Group { children, .. } => {
+        FilterExpression::Group { operator, children } => {
             if children.is_empty() {
                 return Err(ExpressionProblem {
                     code: "expression_group_empty",
@@ -701,48 +741,45 @@ fn validate_expression(
                     path: format!("{path}.children"),
                 });
             }
-            for (index, child) in children.iter().enumerate() {
-                validate_expression(
-                    child,
-                    available,
-                    &format!("{path}.children[{index}]"),
-                    depth + 1,
-                    nodes,
-                )?;
-            }
+            let children = children
+                .iter()
+                .enumerate()
+                .map(|(index, child)| {
+                    compile_expression(
+                        child,
+                        available,
+                        &format!("{path}.children[{index}]"),
+                        depth + 1,
+                        nodes,
+                    )
+                })
+                .collect::<Result<_, _>>()?;
+            Ok(CompiledExpression::Group {
+                operator: *operator,
+                children,
+            })
         }
         FilterExpression::Not { child } => {
-            validate_expression(child, available, &format!("{path}.child"), depth + 1, nodes)?;
-        }
-    }
-    Ok(())
-}
-
-impl FilterConfig {
-    fn matches(&self, item: &Value) -> bool {
-        match &self.expression {
-            Some(expression) => expression.matches(item),
-            None => item
-                .as_object()
-                .is_some_and(|object| matches_filters(object, &self.filters, self.filter_mode)),
+            compile_expression(child, available, &format!("{path}.child"), depth + 1, nodes)
+                .map(|child| CompiledExpression::Not(Box::new(child)))
         }
     }
 }
 
-impl FilterExpression {
+impl CompiledExpression<'_> {
     fn matches(&self, item: &Value) -> bool {
         match self {
             Self::Condition {
-                field,
+                path,
                 quantifier,
                 operator,
-                value,
-            } => matches_path_condition(item, field, *quantifier, *operator, value),
+                expected,
+            } => matches_path_condition(item, path, *quantifier, *operator, expected),
             Self::Group { operator, children } => match operator {
                 FilterGroupOperator::And => children.iter().all(|child| child.matches(item)),
                 FilterGroupOperator::Or => children.iter().any(|child| child.matches(item)),
             },
-            Self::Not { child } => !child.matches(item),
+            Self::Not(child) => !child.matches(item),
         }
     }
 }
@@ -875,15 +912,12 @@ fn resolve_filter_path<'a>(
 
 fn matches_path_condition(
     item: &Value,
-    path: &str,
+    path: &[FilterPathSegment],
     quantifier: FilterQuantifier,
     operator: FilterOperator,
     expected: &str,
 ) -> bool {
-    let Ok(segments) = parse_filter_path(path) else {
-        return false;
-    };
-    let Some(values) = resolve_filter_path(item, &segments) else {
+    let Some(values) = resolve_filter_path(item, path) else {
         return false;
     };
     match quantifier {
@@ -950,7 +984,7 @@ fn execute_project(
     });
     let output_schema = project_schema(input_schema, &config.fields);
     success(
-        output,
+        output.into(),
         Some(input_schema.clone()),
         Some(output_schema),
         preview_limit,
@@ -961,7 +995,7 @@ fn execute_project(
 
 fn execute_sink(
     node_id: &str,
-    input: &[Value],
+    input: &Rows,
     input_schema: &Value,
     config: &SinkConfig,
 ) -> StepOutcome {
@@ -1034,7 +1068,7 @@ fn execute_sink(
         "values": values,
     });
     success(
-        input.to_vec(),
+        Rc::clone(input),
         Some(input_schema.clone()),
         None,
         SINK_PREVIEW_LIMIT,
@@ -1044,7 +1078,7 @@ fn execute_sink(
 }
 
 fn success(
-    data: Vec<Value>,
+    data: Rows,
     input_schema: Option<Value>,
     output_schema: Option<Value>,
     preview_limit: usize,

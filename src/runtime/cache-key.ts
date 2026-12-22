@@ -52,14 +52,21 @@ export const canonicalizeForCache = (value: unknown): unknown => {
 export const stableSerializeForCache = (value: unknown): string =>
   JSON.stringify(canonicalizeForCache(value));
 
+/**
+ * FNV-1a over 64 bits, held as two 32-bit halves: a source is hashed in full on
+ * every run, and `BigInt` arithmetic per byte costs a visible pause there.
+ * The prime is 2^40 + 0x1b3, hence the extra `low << 8` in the high half.
+ */
 const fnv1a64 = (value: string): string => {
-  let hash = 0xcbf29ce484222325n;
-  const prime = 0x100000001b3n;
+  let high = 0xcbf29ce4;
+  let low = 0x84222325;
   for (const byte of new TextEncoder().encode(value)) {
-    hash ^= BigInt(byte);
-    hash = BigInt.asUintN(64, hash * prime);
+    const mixed = (low ^ byte) >>> 0;
+    const product = mixed * 0x1b3;
+    low = product >>> 0;
+    high = (Math.imul(high, 0x1b3) + (product - low) / 0x1_0000_0000 + (mixed << 8)) >>> 0;
   }
-  return hash.toString(16).padStart(16, "0");
+  return high.toString(16).padStart(8, "0") + low.toString(16).padStart(8, "0");
 };
 
 /** Computes an opaque key whose lineage stops at the immediate parent. */
