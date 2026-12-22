@@ -156,12 +156,7 @@ export interface ExecutePlanRecordSchema {
   readonly fields: readonly ExecutePlanFieldSchema[];
 }
 
-export interface ExecutePlanValueVectorSchema {
-  readonly kind: "value-vector";
-  readonly value_type: "string";
-}
-
-export type ExecutePlanDataSchema = ExecutePlanRecordSchema | ExecutePlanValueVectorSchema;
+export type ExecutePlanDataSchema = ExecutePlanRecordSchema;
 
 /** Wire-shape dataset reference; the session/backend identity is added client-side. */
 export interface ExecutePlanDatasetRef {

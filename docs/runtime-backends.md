@@ -68,14 +68,12 @@ Dataset IDs остаются непрозрачными и не сохраняю
 отдельный сервис нужны только для серверных заданий, общего доступа к datasets
 или объёмов выше практических браузерных лимитов.
 
-Динамическая загрузка реализована. Воркер движка решает, нужен ли DuckDB, по
-предикату из `src/engine/value-vector-plan.ts`, который не тянет runtime-зависимостей,
-и только затем делает `import()` исполнителя. `@duckdb/duckdb-wasm` и
-`apache-arrow` уезжают в отдельный чанк: entry воркера весит 3,6 КиБ вместо
-1063 КиБ. Для code splitting воркер собирается в формате ES (`worker.format` в
-`vite.config.ts`); при дефолтном IIFE ленивый импорт был бы инлайнен обратно.
-Тест `tests/build-output.test.mjs` проверяет, что в entry нет кода DuckDB и что
-он лежит отдельным чанком.
+Сейчас DuckDB в приложение не входит. Конвейер «Список → По шаблону» раньше
+исполнялся в DuckDB ради одной подстановки строки и тянул около 39 МБ assets;
+теперь его целиком исполняет Rust-движок. Вывод шаблона буквальный, без
+CSV-экранирования: кавычки задаёт сам шаблон. Поведение закрепляет
+`tests/list-template.test.mjs`, а `tests/build-output.test.mjs` проверяет, что
+DuckDB не попал в сборку.
 
 ## Состояние
 
@@ -112,7 +110,7 @@ wire-статистике, `RuntimeStats.durationMs` в контракте). Ч�
 
 ## Результаты spike `source.parquet → transform.aggregate → preview`
 
-Стенд: `spike/duckdb-parquet/` (только dev, в сборку не входит). Запуск:
+Стенд: `spike/duckdb-parquet/` (только dev, `@duckdb/duckdb-wasm` стоит в devDependencies). Запуск:
 `npm run dev`, затем `/spike/duckdb-parquet/?rows=200000`. Замеры сделаны в
 Chromium на localhost, DuckDB-Wasm 1.32, mvp-бандл (однопоточный).
 
@@ -155,5 +153,4 @@ DuckDB окупается только там, где у Rust-конвейера
 входов (там память как раз может стать узким местом), стоимость перегона данных
 между backend через Arrow IPC и OPFS-персистентность. Будущий
 `@peregon/runtime-duckdb-wasm` должен реализовать тот же контракт
-`RuntimeBackend` со своим `backendId`; существующий value-vector конвейер
-остаётся точечным исключением до этого момента.
+`RuntimeBackend` со своим `backendId`.

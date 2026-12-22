@@ -834,9 +834,8 @@ fn format_template(
                 Some(Value::Null) | None => {
                     *empty_values += 1;
                     if !skip_empty {
-                        push_value(
+                        push_literal(
                             template.replace("{value}", ""),
-                            delimiter,
                             unique,
                             &mut seen,
                             &mut values,
@@ -853,9 +852,8 @@ fn format_template(
                     if raw.is_empty() && skip_empty {
                         *empty_values += 1;
                     } else {
-                        push_value(
+                        push_literal(
                             template.replace("{value}", &raw),
-                            delimiter,
                             unique,
                             &mut seen,
                             &mut values,
@@ -1197,6 +1195,20 @@ fn filter_text(value: &Value) -> String {
         Value::String(text) => text.to_owned(),
         _ => value_to_text(value),
     }
+}
+
+/// Template output is literal: the template itself decides on quoting, so
+/// CSV-style escaping would turn `"{value}"` into `"""A"""`.
+fn push_literal(
+    text: String,
+    unique: bool,
+    seen: &mut HashSet<String>,
+    values: &mut Vec<String>,
+) {
+    if unique && !seen.insert(text.clone()) {
+        return;
+    }
+    values.push(text);
 }
 
 fn push_value(

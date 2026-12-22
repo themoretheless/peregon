@@ -83,13 +83,6 @@ const valueKind = (kind: string): RuntimeValueKind =>
 
 const toRuntimeSchema = (schema: ExecutePlanDataSchema | null): RuntimeSchema | undefined => {
   if (!schema) return undefined;
-  if (schema.kind === "value-vector") {
-    return {
-      kind: "array",
-      fields: [{ path: "/value", name: "value", kind: "string", nullable: false, optional: false }],
-      revision: 0,
-    };
-  }
   return {
     kind: "records",
     fields: schema.fields.map((field) => ({
