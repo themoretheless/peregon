@@ -1199,12 +1199,7 @@ fn filter_text(value: &Value) -> String {
 
 /// Template output is literal: the template itself decides on quoting, so
 /// CSV-style escaping would turn `"{value}"` into `"""A"""`.
-fn push_literal(
-    text: String,
-    unique: bool,
-    seen: &mut HashSet<String>,
-    values: &mut Vec<String>,
-) {
+fn push_literal(text: String, unique: bool, seen: &mut HashSet<String>, values: &mut Vec<String>) {
     if unique && !seen.insert(text.clone()) {
         return;
     }
