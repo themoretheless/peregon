@@ -11,14 +11,23 @@ interface IncomingMessage {
   request: EngineRequest;
 }
 
-const wasmReady = init();
+let wasmReady: Promise<unknown> | undefined;
+
+/** Keeps a finished load, but lets the next request retry a failed one. */
+const ready = (): Promise<unknown> => wasmReady ??= init().catch((error: unknown) => {
+  wasmReady = undefined;
+  throw error;
+});
+
+// Load ahead of the first request; that request reports a failure, if any.
+ready().catch(() => {});
 
 self.onmessage = async (event: MessageEvent<IncomingMessage>) => {
   const { id, request } = event.data;
   const startedAt = performance.now();
 
   try {
-    await wasmReady;
+    await ready();
     const response = JSON.parse(process_request(JSON.stringify(request)));
     self.postMessage({
       id,
