@@ -8,7 +8,7 @@
     "packages/*"
   ],
   "engines": {
-    "node": ">=22.13.0"
+    "node": ">=22.19.0"
   },
   "scripts": {
     "syntax:build": "npm run build --workspace @peregon/syntax-engine",
@@ -20,20 +20,23 @@
     "build:pages": "npm run wasm:release && npm run typecheck && GITHUB_PAGES=true vite build",
     "preview": "WRANGLER_LOG_PATH=.wrangler/wrangler.log vite preview",
     "bench:syntax": "npm run syntax:build && node tests/syntax-engine.bench.mjs",
+    "bench:engine": "npm run wasm:release && node --experimental-strip-types tests/engine.bench.mjs",
+    "test:browser": "npm run build:pages && GITHUB_PAGES=true node tests/browser/smoke.mjs",
     "test": "cargo test --manifest-path wasm/Cargo.toml --locked --offline && npm run build && node --experimental-strip-types --test tests/*.test.mjs"
   },
   "dependencies": {
     "@peregon/syntax-engine": "0.1.0",
-    "vue": "3.5.40"
+    "vue": "3.5.48"
   },
   "devDependencies": {
-    "@cloudflare/vite-plugin": "1.37.1",
+    "@cloudflare/vite-plugin": "1.72.3",
     "@duckdb/duckdb-wasm": "^1.32.0",
     "@types/node": "22.19.19",
-    "@vitejs/plugin-vue": "6.0.8",
+    "@vitejs/plugin-vue": "6.1.2",
+    "playwright-core": "1.66.1",
     "typescript": "5.9.3",
-    "vite": "8.0.13",
-    "vue-tsc": "3.3.7",
-    "wrangler": "4.92.0"
+    "vite": "8.4.5",
+    "vue-tsc": "3.4.4",
+    "wrangler": "4.175.0"
   }
 }

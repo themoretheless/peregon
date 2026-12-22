@@ -17,7 +17,7 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v5
         with:
-          node-version: 22.13.0
+          node-version: 22.19.0
           cache: npm
 
       - name: Set up Rust
@@ -43,3 +43,6 @@ jobs:
 
       - name: Run Rust tests, type check, build, and JavaScript tests
         run: npm test
+
+      - name: Run the Pages build in a browser
+        run: npm run test:browser
