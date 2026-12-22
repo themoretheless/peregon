@@ -1,0 +1,45 @@
+name: Tests
+
+on:
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: 22.13.0
+          cache: npm
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@1.96.0
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: wasm
+
+      - name: Install WebAssembly build tools
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-pack@0.14.0,wasm-bindgen-cli@0.2.125
+
+      - name: Install JavaScript dependencies
+        run: npm ci
+
+      - name: Fetch Rust dependencies
+        run: cargo fetch --manifest-path wasm/Cargo.toml --locked
+
+      - name: Run Rust tests, type check, build, and JavaScript tests
+        run: npm test

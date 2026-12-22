@@ -42,6 +42,7 @@ npm test
 ## GitHub Pages
 
 Deployment runs automatically from the `main` branch through GitHub Actions.
+The complete test suite must pass first; it also runs on every pull request.
 In the repository settings, select
 **Settings → Pages → Source → GitHub Actions**.
 
