@@ -8,7 +8,10 @@ permissions: {}
 
 jobs:
   review:
-    if: ${{ github.event.pull_request.draft == false }}
+    # pull_request_target gives forks a write token, so only branches of this repository run.
+    if: >-
+      ${{ github.event.pull_request.draft == false
+      && github.event.pull_request.head.repo.full_name == github.repository }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
