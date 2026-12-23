@@ -4,8 +4,8 @@ interface PreviewRows {
   readonly preview: readonly JsonValue[];
 }
 
-// A node preview holds every row, and the same result is rendered by both the
-// node card and the inspector within one run. Serialize each row array
+// The same result is rendered by both the node card and the inspector within one
+// run. Serialize each row array
 // once per rendering and let the text fall out of the map with the rows. Keying
 // by the array also covers rows loaded on demand from a retained dataset. The
 // two renderings keep separate maps so one can never answer with the other's

@@ -2002,6 +2002,7 @@ textarea.node-result-output,
   display: flex;
   align-items: center;
   justify-content: flex-end;
+  flex-wrap: wrap;
   gap: 5px;
 }
 
@@ -2029,7 +2030,7 @@ textarea.node-result-output,
   border-radius: 999px;
   color: #78cbbb;
   background: transparent;
-  font: inherit;
+  font: 650 8px ui-monospace, SFMono-Regular, Menlo, monospace;
   white-space: nowrap;
   cursor: pointer;
 }

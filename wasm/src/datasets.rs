@@ -1,9 +1,10 @@
 //! Session-scoped in-memory dataset store for the Rust/WASM runtime backend.
 //!
-//! Node results reference datasets by content-addressed ids, so equal outputs
-//! from repeated runs share one entry. The store is bounded and evicts by LRU;
-//! an evicted dataset simply loses preview availability and is re-registered
-//! on the next execution of the producing step.
+//! Node results reference datasets by opaque ids. Steps that share one row
+//! allocation share one entry, which costs a pointer comparison instead of
+//! hashing the rows. The store is bounded and evicts by LRU; an evicted dataset
+//! simply loses preview availability and is re-registered on the next execution
+//! of the producing step.
 
 use serde_json::{json, Value};
 use std::cell::RefCell;
@@ -13,13 +14,13 @@ use std::rc::Rc;
 pub(crate) const DEFAULT_PREVIEW_LIMIT: usize = 50;
 pub(crate) const MAX_PREVIEW_LIMIT: usize = 1000;
 const MAX_DATASET_ENTRIES: usize = 64;
-const MAX_SINGLE_DATASET_BYTES: usize = 8 * 1024 * 1024;
-const MAX_TOTAL_DATASET_BYTES: usize = 24 * 1024 * 1024;
+// The interface receives only the first rows of a node and reads the rest from
+// here, so a dataset the app accepts as a source has to fit.
+const MAX_DATASET_BYTES: usize = 64 * 1024 * 1024;
 
 struct StoredDataset {
     kind: &'static str,
     items: Rc<[Value]>,
-    content_hash: String,
     approximate_bytes: usize,
 }
 
@@ -28,19 +29,30 @@ struct DatasetStore {
     entries: HashMap<String, StoredDataset>,
     lru: VecDeque<String>,
     approximate_bytes: usize,
+    last_id: u64,
 }
 
 thread_local! {
     static DATASETS: RefCell<DatasetStore> = RefCell::new(DatasetStore::default());
 }
 
-fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in bytes {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+/// Estimates the JSON size of rows without writing them out.
+pub(crate) fn approximate_bytes(items: &[Value]) -> usize {
+    items.iter().map(|item| value_bytes(item) + 1).sum()
+}
+
+fn value_bytes(value: &Value) -> usize {
+    match value {
+        Value::Null | Value::Bool(_) => 5,
+        Value::Number(_) => 8,
+        Value::String(text) => text.len() + 2,
+        Value::Array(items) => approximate_bytes(items) + 2,
+        Value::Object(fields) => fields
+            .iter()
+            .map(|(name, value)| name.len() + 4 + value_bytes(value))
+            .sum::<usize>()
+            + 2,
     }
-    hash
 }
 
 fn touch(store: &mut DatasetStore, dataset_id: &str) {
@@ -50,7 +62,7 @@ fn touch(store: &mut DatasetStore, dataset_id: &str) {
 
 fn evict_until_fits(store: &mut DatasetStore, incoming_bytes: usize) {
     while store.entries.len() >= MAX_DATASET_ENTRIES
-        || store.approximate_bytes + incoming_bytes > MAX_TOTAL_DATASET_BYTES
+        || store.approximate_bytes + incoming_bytes > MAX_DATASET_BYTES
     {
         let Some(oldest) = store.lru.pop_front() else {
             break;
@@ -63,47 +75,53 @@ fn evict_until_fits(store: &mut DatasetStore, incoming_bytes: usize) {
     }
 }
 
-/// Registers node output data and returns its `{dataset_id, kind, content_hash}`
-/// reference, or `None` when the payload cannot be stored (serialization failure
-/// or an oversized dataset). A missing reference only disables on-demand preview.
-pub(crate) fn register(kind: &'static str, items: &Rc<[Value]>) -> Option<Value> {
-    let serialized = serde_json::to_vec(&items[..]).ok()?;
-    let approximate_bytes = serialized.len();
-    if approximate_bytes > MAX_SINGLE_DATASET_BYTES {
+/// Keeps node output data and returns its `{dataset_id, kind}` reference, or
+/// `None` when the data is too large. A missing reference only disables
+/// on-demand preview. `previous_id` brings an evicted dataset back under the id
+/// its cached result already carries.
+pub(crate) fn register(
+    kind: &'static str,
+    items: &Rc<[Value]>,
+    approximate_bytes: usize,
+    previous_id: Option<&str>,
+) -> Option<Value> {
+    if approximate_bytes > MAX_DATASET_BYTES {
         return None;
     }
-    let content_hash = format!("{:016x}", fnv1a_64(&serialized));
-    let dataset_id = format!("ds-{content_hash}");
-    let reference = json!({
-        "dataset_id": dataset_id,
-        "kind": kind,
-        "content_hash": content_hash,
-    });
-
     DATASETS.with(|datasets| {
         let mut store = datasets.borrow_mut();
-        if store.entries.contains_key(&dataset_id) {
-            touch(&mut store, &dataset_id);
-            return;
-        }
-        evict_until_fits(&mut store, approximate_bytes);
-        store.approximate_bytes += approximate_bytes;
-        store.lru.push_back(dataset_id.clone());
-        store.entries.insert(
-            dataset_id.clone(),
-            StoredDataset {
-                kind,
-                items: Rc::clone(items),
-                content_hash,
-                approximate_bytes,
-            },
-        );
-    });
-    Some(reference)
+        let shared = store
+            .entries
+            .iter()
+            .find(|(_, entry)| Rc::ptr_eq(&entry.items, items))
+            .map(|(id, _)| id.clone());
+        let dataset_id = if let Some(id) = shared {
+            touch(&mut store, &id);
+            id
+        } else {
+            let id = previous_id.map(str::to_owned).unwrap_or_else(|| {
+                store.last_id += 1;
+                format!("ds-{}", store.last_id)
+            });
+            evict_until_fits(&mut store, approximate_bytes);
+            store.approximate_bytes += approximate_bytes;
+            store.lru.push_back(id.clone());
+            store.entries.insert(
+                id.clone(),
+                StoredDataset {
+                    kind,
+                    items: Rc::clone(items),
+                    approximate_bytes,
+                },
+            );
+            id
+        };
+        Some(json!({ "dataset_id": dataset_id, "kind": kind }))
+    })
 }
 
 /// Reports whether a dataset is still resident, refreshing its LRU position.
-/// Lets a cached step keep its existing reference instead of re-serializing data.
+/// Lets a cached step keep its existing reference.
 pub(crate) fn retain(dataset_id: &str) -> bool {
     DATASETS.with(|datasets| {
         let mut store = datasets.borrow_mut();
@@ -115,8 +133,8 @@ pub(crate) fn retain(dataset_id: &str) -> bool {
     })
 }
 
-/// Returns a bounded sample of a stored dataset in the engine response shape.
-pub(crate) fn preview(dataset_id: &str, limit: Option<usize>) -> Value {
+/// Returns one page of a stored dataset in the engine response shape.
+pub(crate) fn preview(dataset_id: &str, offset: usize, limit: Option<usize>) -> Value {
     let limit = limit.unwrap_or(DEFAULT_PREVIEW_LIMIT).min(MAX_PREVIEW_LIMIT);
     DATASETS.with(|datasets| {
         let mut store = datasets.borrow_mut();
@@ -130,15 +148,14 @@ pub(crate) fn preview(dataset_id: &str, limit: Option<usize>) -> Value {
                 },
             });
         };
-        let items: Vec<Value> = entry.items.iter().take(limit).cloned().collect();
+        let items: Vec<Value> = entry.items.iter().skip(offset).take(limit).cloned().collect();
         let response = json!({
             "ok": true,
             "dataset_id": dataset_id,
             "kind": entry.kind,
-            "content_hash": entry.content_hash,
             "items": items,
             "total_items": entry.items.len(),
-            "truncated": entry.items.len() > limit,
+            "truncated": entry.items.len() > offset.saturating_add(limit),
         });
         touch(&mut store, dataset_id);
         response
@@ -182,21 +199,26 @@ mod tests {
         (0..count).map(|index| json!({"id": index})).collect()
     }
 
+    fn keep(items: &Rc<[Value]>) -> Option<Value> {
+        register("records", items, approximate_bytes(items), None)
+    }
+
     #[test]
-    fn register_is_content_addressed_and_previewable() {
+    fn steps_sharing_rows_share_one_previewable_dataset() {
         clear();
-        let first = register("records", &rows(3)).unwrap();
-        let second = register("records", &rows(3)).unwrap();
-        assert_eq!(first, second);
+        let shared = rows(3);
+        let first = keep(&shared).unwrap();
+        assert_eq!(first, keep(&shared).unwrap());
+        assert_ne!(first, keep(&rows(3)).unwrap());
 
         let dataset_id = first["dataset_id"].as_str().unwrap();
-        let sample = preview(dataset_id, Some(2));
+        let sample = preview(dataset_id, 0, Some(2));
         assert_eq!(sample["ok"], true);
         assert_eq!(sample["items"].as_array().unwrap().len(), 2);
         assert_eq!(sample["total_items"], 3);
         assert_eq!(sample["truncated"], true);
 
-        let full = preview(dataset_id, None);
+        let full = preview(dataset_id, 0, None);
         assert_eq!(full["items"].as_array().unwrap().len(), 3);
         assert_eq!(full["truncated"], false);
     }
@@ -204,12 +226,12 @@ mod tests {
     #[test]
     fn released_and_unknown_datasets_fail_preview() {
         clear();
-        let reference = register("records", &rows(1)).unwrap();
+        let reference = keep(&rows(1)).unwrap();
         let dataset_id = reference["dataset_id"].as_str().unwrap().to_owned();
         assert_eq!(release(&[dataset_id.clone()])["released"], 1);
         assert_eq!(release(&[dataset_id.clone()])["released"], 0);
-        assert_eq!(preview(&dataset_id, None)["ok"], false);
-        assert_eq!(preview("ds-missing", None)["ok"], false);
+        assert_eq!(preview(&dataset_id, 0, None)["ok"], false);
+        assert_eq!(preview("ds-missing", 0, None)["ok"], false);
     }
 
     #[test]
@@ -217,25 +239,25 @@ mod tests {
         clear();
         let mut ids = Vec::new();
         for index in 0..=MAX_DATASET_ENTRIES {
-            let reference = register("records", &Rc::from([json!({"unique": index})])).unwrap();
+            let reference = keep(&Rc::from([json!({"unique": index})])).unwrap();
             ids.push(reference["dataset_id"].as_str().unwrap().to_owned());
         }
-        assert_eq!(preview(&ids[0], None)["ok"], false);
-        assert_eq!(preview(ids.last().unwrap(), None)["ok"], true);
+        assert_eq!(preview(&ids[0], 0, None)["ok"], false);
+        assert_eq!(preview(ids.last().unwrap(), 0, None)["ok"], true);
     }
 
     #[test]
     fn retain_reports_residency_and_protects_from_eviction() {
         clear();
-        let kept = register("records", &Rc::from([json!({"unique": "kept"})])).unwrap();
+        let kept = keep(&Rc::from([json!({"unique": "kept"})])).unwrap();
         let kept_id = kept["dataset_id"].as_str().unwrap().to_owned();
-        let doomed = register("records", &Rc::from([json!({"unique": "doomed"})])).unwrap();
+        let doomed = keep(&Rc::from([json!({"unique": "doomed"})])).unwrap();
         let doomed_id = doomed["dataset_id"].as_str().unwrap().to_owned();
 
         // Every later insert re-touches `kept`, so `doomed` becomes the oldest entry.
         for index in 0..MAX_DATASET_ENTRIES {
             assert!(retain(&kept_id));
-            register("records", &Rc::from([json!({"filler": index})])).unwrap();
+            keep(&Rc::from([json!({"filler": index})])).unwrap();
         }
         assert!(retain(&kept_id));
         assert!(!retain(&doomed_id));
@@ -245,16 +267,45 @@ mod tests {
     #[test]
     fn oversized_dataset_is_not_registered() {
         clear();
-        let oversized = Rc::from([json!({"payload": "x".repeat(MAX_SINGLE_DATASET_BYTES + 1)})]);
-        assert!(register("records", &oversized).is_none());
+        let oversized = Rc::from([json!({"payload": "x".repeat(MAX_DATASET_BYTES + 1)})]);
+        assert!(keep(&oversized).is_none());
+    }
+
+    #[test]
+    fn pages_cover_the_dataset_without_gaps() {
+        clear();
+        let reference = keep(&rows(5)).unwrap();
+        let dataset_id = reference["dataset_id"].as_str().unwrap();
+        let page = |offset| preview(dataset_id, offset, Some(2));
+        assert_eq!(page(0)["items"], json!([{"id": 0}, {"id": 1}]));
+        assert_eq!(page(2)["items"], json!([{"id": 2}, {"id": 3}]));
+        assert_eq!(page(2)["truncated"], true);
+        assert_eq!(page(4)["items"], json!([{"id": 4}]));
+        assert_eq!(page(4)["truncated"], false);
+        assert_eq!(page(9)["items"], json!([]));
+        assert_eq!(page(usize::MAX)["truncated"], false);
+    }
+
+    #[test]
+    fn an_evicted_dataset_returns_under_its_previous_id() {
+        clear();
+        let items = rows(1);
+        let reference = keep(&items).unwrap();
+        let dataset_id = reference["dataset_id"].as_str().unwrap();
+        release(&[dataset_id.to_owned()]);
+        assert_eq!(
+            register("records", &items, 1, Some(dataset_id)).unwrap(),
+            reference
+        );
+        assert_eq!(preview(dataset_id, 0, None)["ok"], true);
     }
 
     #[test]
     fn preview_limit_is_clamped() {
         clear();
-        let reference = register("records", &rows(MAX_PREVIEW_LIMIT + 5)).unwrap();
+        let reference = keep(&rows(MAX_PREVIEW_LIMIT + 5)).unwrap();
         let dataset_id = reference["dataset_id"].as_str().unwrap();
-        let sample = preview(dataset_id, Some(usize::MAX));
+        let sample = preview(dataset_id, 0, Some(usize::MAX));
         assert_eq!(
             sample["items"].as_array().unwrap().len(),
             MAX_PREVIEW_LIMIT

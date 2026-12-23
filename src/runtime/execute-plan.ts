@@ -40,7 +40,8 @@ export interface PlanFilterCondition {
 }
 
 export interface SourceStepConfig {
-  readonly data: string;
+  /** Left out only on the wire, when the engine still holds this source. */
+  readonly data?: string;
   readonly format: PlanSourceFormat;
   readonly path: string;
   readonly csv_delimiter: string;
@@ -162,7 +163,6 @@ export type ExecutePlanDataSchema = ExecutePlanRecordSchema;
 export interface ExecutePlanDatasetRef {
   readonly dataset_id: string;
   readonly kind: string;
-  readonly content_hash: string;
 }
 
 export interface ExecutePlanNodeResult {
@@ -170,8 +170,8 @@ export interface ExecutePlanNodeResult {
   readonly cached: boolean;
   readonly preview: readonly JsonValue[];
   /**
-   * Only ever true for callers that passed an explicit `previewLimit`. The app
-   * does not, so its previews carry every row and this stays false.
+   * True when the node has more rows than `previewLimit`; the rest is read from
+   * `dataset` page by page.
    */
   readonly preview_truncated: boolean;
   /** Present when the full node output is retained in the backend dataset store. */
@@ -366,9 +366,11 @@ const sinkConfig = (
   };
 };
 
+/** Rows of every node the app asks for with a run; more are loaded on demand. */
+export const PREVIEW_ROWS = 100;
+
 /**
- * The preview window used when a caller asks for no particular one, which is
- * what the app itself does: node previews are shown in full.
+ * The preview window used when a caller asks for no particular one: every row.
  *
  * It is a concrete number rather than `Infinity` because the plan crosses a
  * JSON boundary into `usize`, and `usize` is 32 bits on wasm32 — anything wider
@@ -386,6 +388,18 @@ const clampPreviewLimit = (value: number | undefined): number =>
   Number.isFinite(value) && (value as number) >= 0
     ? Math.min(UNLIMITED_PREVIEW, Math.trunc(value as number))
     : UNLIMITED_PREVIEW;
+
+/**
+ * Keys of the sources in the latest plan. Hashing a source reads its whole text,
+ * while an edit elsewhere in the graph leaves that text the very same string.
+ */
+let latestSourceKeys: readonly { readonly config: SourceStepConfig; readonly key: string }[] = [];
+
+const sameSource = (left: SourceStepConfig, right: SourceStepConfig): boolean =>
+  left.format === right.format
+  && left.path === right.path
+  && left.csv_delimiter === right.csv_delimiter
+  && left.data === right.data;
 
 /**
  * Compiles a validated Graph v2 snapshot into the stable snake_case wire shape
@@ -406,6 +420,7 @@ export const buildExecutionPlanRequest = (
   const legacyById = new Map((options.legacyNodes ?? []).map((node) => [node.id, node]));
   const steps: ExecutePlanStep[] = [];
   const cacheKeysByNodeId = new Map<string, string>();
+  const sourceKeys: { config: SourceStepConfig; key: string }[] = [];
 
   const cacheKey = (step: Omit<ExecutePlanStepBase, "cache_key"> & {
     readonly node_type: ExecutePlanStep["node_type"];
@@ -423,7 +438,9 @@ export const buildExecutionPlanRequest = (
 
     if (definition.category === "source") {
       const base = { node_id: node.id, node_type: "source" as const, config: sourceConfig(node, config) };
-      const key = cacheKey(base);
+      const key = latestSourceKeys.find((known) => sameSource(known.config, base.config))?.key
+        ?? cacheKey(base);
+      sourceKeys.push({ config: base.config, key });
       steps.push({ ...base, cache_key: key });
       cacheKeysByNodeId.set(node.id, key);
       continue;
@@ -465,6 +482,7 @@ export const buildExecutionPlanRequest = (
     }
   }
 
+  latestSourceKeys = sourceKeys;
   return {
     action: "execute_plan",
     plan: {

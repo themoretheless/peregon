@@ -49,6 +49,7 @@ export type EngineRequest =
   | {
       action: "preview_dataset";
       dataset_id: string;
+      offset?: number;
       limit?: number;
     }
   | {
@@ -99,7 +100,6 @@ export type EngineRequest =
 
 export interface AnalyzeSuccess {
   ok: true;
-  formatted_json: string;
   root_type: string;
   array_paths: ArrayInfo[];
 }
@@ -163,7 +163,6 @@ export interface PreviewDatasetSuccess {
   ok: true;
   dataset_id: string;
   kind: string;
-  content_hash: string;
   items: unknown[];
   total_items: number;
   truncated: boolean;

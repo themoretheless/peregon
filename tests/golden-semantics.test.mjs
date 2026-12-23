@@ -247,6 +247,31 @@ test("a broken source names the line and column", () => {
   assert.deepEqual(failure(csv("")), ["invalid_source", "1:1"]);
 });
 
+test("a bounded preview changes what is shown, never what is computed", () => {
+  const rows = Array.from({ length: 250 }, (_, id) => ({ id }));
+  const build = (previewLimit) => {
+    const request = buildExecutionPlanRequest({
+      version: 2, id: "bounded", revision: 1,
+      nodes: [
+        { id: "source", type: "source.json", position: { x: 0, y: 0 }, config: { text: JSON.stringify(rows) } },
+        { id: "out", type: "sink.csv", position: { x: 1, y: 0 }, config: {} },
+      ],
+      connections: [{ id: "c", from: { nodeId: "source", port: "records" }, to: { nodeId: "out", port: "records" } }],
+    }, { previewLimit });
+    return JSON.parse(process_request(JSON.stringify(request)));
+  };
+  const bounded = build(100);
+  assert.equal(bounded.nodes.source.preview_truncated, true);
+  assert.equal(bounded.nodes.source.stats.output_items, 250);
+  assert.equal(bounded.sink_outputs.out, build(undefined).sink_outputs.out);
+
+  const page = JSON.parse(process_request(JSON.stringify({
+    action: "preview_dataset", dataset_id: bounded.nodes.source.dataset.dataset_id, offset: 100, limit: 1000,
+  })));
+  assert.deepEqual([...bounded.nodes.source.preview, ...page.items], rows);
+  assert.equal(page.truncated, false);
+});
+
 // Known defects of the current engine. The assertions state the wanted result.
 test("json output keeps the chosen field order", { todo: "fields come out alphabetically" }, () => {
   const written = run(json('[{"z":1,"id":2,"a":3}]'), sink("json", { fields: ["z", "id", "a"] })).output;

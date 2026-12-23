@@ -113,6 +113,21 @@ test("source data changes invalidate the source and every descendant branch", ()
   assert.notEqual(next.sibling, original.sibling);
 });
 
+test("a remembered source key equals a computed one for every setting", () => {
+  const graphs = ["/stores", "/other"].flatMap((arrayPath) => [",", ";"].flatMap((csvDelimiter) =>
+    ["[]", "[1]"].map((text) => {
+      const graph = baseGraph();
+      graph.nodes[0].config = { text, arrayPath, csvDelimiter };
+      return graph;
+    })));
+  const sourceStep = (graph) => buildExecutionPlanRequest(graph).plan.steps[0];
+  for (const graph of [...graphs, ...graphs.toReversed()]) {
+    for (const step of [sourceStep(graph), sourceStep(graph)]) {
+      assert.equal(step.cache_key, computeExecutePlanStepCacheKey({ node_type: "source", config: step.config }));
+    }
+  }
+});
+
 test("middle condition changes invalidate only that node and its descendants", () => {
   const original = cacheKeys(baseGraph());
   const changed = baseGraph();

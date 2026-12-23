@@ -21,9 +21,11 @@ import {
 } from "./graph-v2";
 import {
   buildExecutionPlanRequest,
+  PREVIEW_ROWS,
   type ExecutePlanNodeResult,
   type ExecutePlanResponse,
 } from "./runtime/execute-plan.ts";
+import { createLatestRunner, editPause } from "./runtime/latest-runner.ts";
 import { listPreviewContent, previewContent } from "./runtime/preview-content.ts";
 import { createSnapshotWriter } from "./pipeline/storage.ts";
 import {
@@ -81,7 +83,8 @@ interface EdgeVisual extends FlowEdge {
 }
 
 interface CacheEntry<T> {
-  signature: string;
+  data: string;
+  settings: string;
   response: T;
   engineVersion: string;
 }
@@ -195,13 +198,30 @@ let suppressNodeClickId = "";
 let suppressNodeClickTimer: number | undefined;
 
 const zoomLabel = computed(() => `${Math.round(zoom.value * 100)}%`);
+const textRevisions = new Map<string, { text: string | undefined; revision: number }>();
+let lastTextRevision = 0;
+
+/** Stands in for a source text in the signature, which would otherwise copy it. */
+function textRevision(nodeId: string, text: string | undefined): number {
+  const known = textRevisions.get(nodeId);
+  if (known && known.text === text) return known.revision;
+  lastTextRevision += 1;
+  textRevisions.set(nodeId, { text, revision: lastTextRevision });
+  return lastTextRevision;
+}
+
+function forgetRemovedTexts() {
+  const present = new Set(nodes.value.map((node) => node.id));
+  for (const nodeId of textRevisions.keys()) if (!present.has(nodeId)) textRevisions.delete(nodeId);
+}
+
 const executionSignature = computed(() =>
   JSON.stringify({
     edges: edges.value.map(({ from, to }) => [from, to]),
     nodes: nodes.value.map((node) => ({
       id: node.id,
       kind: node.kind,
-      json: node.json,
+      text: textRevision(node.id, node.json),
       sourceFormat: node.sourceFormat,
       csvDelimiter: node.csvDelimiter,
       csvIncludeHeader: node.csvIncludeHeader,
@@ -288,16 +308,21 @@ function paneTruncationFor(nodeId: string | undefined, result: ExecutePlanNodeRe
 }
 
 function expandableNodeId(nodeId: string | undefined): string | undefined {
-  if (!nodeId || expandedPreviews[nodeId]) return undefined;
+  if (!nodeId) return undefined;
   const result = executionResults[nodeId];
-  return result?.ok && result.dataset && result.preview_truncated ? nodeId : undefined;
+  return result?.ok && result.dataset && paneTruncationFor(nodeId, result).truncated ? nodeId : undefined;
 }
 
-const FULL_PREVIEW_LIMIT = 1000;
+/** Tells on a card that its preview shows only the beginning. */
+function previewWindowNote(node: FlowNode) {
+  return (node.previewStats?.matched_items ?? 0) > PREVIEW_ROWS ? ` · первые ${PREVIEW_ROWS}` : "";
+}
+
+const PREVIEW_PAGE_ROWS = 1000;
 
 /**
  * Frees datasets the finished run stopped referencing. Releasing after the run
- * keeps content-addressed ids that both runs produce alive; datasets from a run
+ * keeps ids that both runs reference alive; datasets from a run
  * superseded mid-flight are reclaimed by the backend's own LRU instead.
  */
 function releaseStaleDatasets(nextRefs: readonly RuntimeDatasetRef[]) {
@@ -316,13 +341,20 @@ function datasetRefsFrom(response: ExecutePlanResponse): RuntimeDatasetRef[] {
 }
 
 async function expandNodePreview(nodeId: string) {
-  const dataset = executionResults[nodeId]?.dataset;
-  if (!dataset || !runtimeBackend || expandingNodes[nodeId]) return;
+  const result = executionResults[nodeId];
+  if (!result?.dataset || !runtimeBackend || expandingNodes[nodeId]) return;
   expandingNodes[nodeId] = true;
   try {
-    const sample = await runtimeBackend.preview(runtimeBackend.datasetRef(dataset), FULL_PREVIEW_LIMIT);
+    const shown = previewItemsFor(nodeId, result);
+    const sample = await runtimeBackend.preview(
+      runtimeBackend.datasetRef(result.dataset),
+      PREVIEW_PAGE_ROWS,
+      shown.length,
+    );
+    // The graph ran again meanwhile, so these rows belong to an older result.
+    if (executionResults[nodeId] !== result) return;
     expandedPreviews[nodeId] = {
-      items: [...sample.items],
+      items: [...shown, ...sample.items],
       totalItems: sample.totalItems,
       truncated: sample.truncated,
     };
@@ -912,6 +944,7 @@ function applyLoadedPipeline(pipeline: LoadedPipeline, options: { preserveSelect
   const { preserveSelection = false, run = true, noticeMessage } = options;
   executionToken += 1;
   nodes.value = pipeline.nodes;
+  forgetRemovedTexts();
   edges.value = pipeline.edges;
   panX.value = pipeline.view.panX;
   panY.value = pipeline.view.panY;
@@ -1053,7 +1086,7 @@ function renderSurface() {
 
 function scheduleExecute(immediate = false) {
   window.clearTimeout(executeTimer);
-  executeTimer = window.setTimeout(executeGraph, immediate ? 0 : 480);
+  executeTimer = window.setTimeout(executeGraph, immediate ? 0 : editPause(lastRunMs.value));
 }
 
 function applyAnalysisResult(sourceNode: FlowNode, response: AnalyzeResponse) {
@@ -1112,7 +1145,9 @@ function applyPlanNodeResult(node: FlowNode, result: ExecutePlanNodeResult | und
   }
 }
 
-async function executeGraph() {
+const executeGraph = createLatestRunner(runGraph);
+
+async function runGraph() {
   if (!client || !runtimeBackend) return;
   const token = ++executionToken;
   const startedAt = performance.now();
@@ -1124,26 +1159,24 @@ async function executeGraph() {
     const sourceNodes = nodes.value.filter((node) => node.kind === "source");
     await Promise.all(
       sourceNodes.map(async (sourceNode) => {
-        const signature = JSON.stringify({
-          data: sourceNode.json ?? "",
-          format: sourceNode.sourceFormat ?? "json",
-          csvDelimiter: sourceNode.csvDelimiter ?? ",",
-        });
+        const data = sourceNode.json ?? "";
+        const settings = JSON.stringify([sourceNode.sourceFormat ?? "json", sourceNode.csvDelimiter ?? ","]);
         const cached = analysisCache.get(sourceNode.id);
-        if (cached?.signature === signature) {
+        if (cached?.data === data && cached.settings === settings) {
           engineVersion.value = cached.engineVersion;
           applyAnalysisResult(sourceNode, cached.response);
           return;
         }
         const reply = await client!.request<AnalyzeResponse>({
           action: "analyze",
-          json: sourceNode.json ?? "",
+          json: data,
           source_format: sourceNode.sourceFormat ?? "json",
           csv_delimiter: sourceNode.csvDelimiter ?? ",",
         });
         if (token !== executionToken) return;
         analysisCache.set(sourceNode.id, {
-          signature,
+          data,
+          settings,
           response: reply.response,
           engineVersion: reply.engineVersion,
         });
@@ -1196,6 +1229,7 @@ async function executeGraph() {
     );
     const request = buildExecutionPlanRequest(toGraphV2(steps.nodes, steps.edges), {
       legacyNodes: steps.nodes,
+      previewLimit: PREVIEW_ROWS,
     });
     const reply = await runtimeBackend.run(request);
     if (token !== executionToken) return;
@@ -1549,12 +1583,13 @@ onBeforeUnmount(() => {
               </div>
               <div class="node-label-row step-result-label">
                 <span>Результат</span>
-                <small v-if="node.previewStats" class="node-ok">{{ node.previewStats.matched_items }} строк</small>
+                <small v-if="node.previewStats" class="node-ok">{{ node.previewStats.matched_items }} строк{{ previewWindowNote(node) }}</small>
               </div>
               <PlainTextViewer
                 v-if="node.sourceFormat === 'list'"
                 class="node-step-preview"
                 :value="node.preview || (node.previewError ? '' : 'Результат появится здесь')"
+                :partial="Boolean(previewWindowNote(node))"
                 :label="`Результат блока ${node.title}`"
               />
               <JsonCodeEditor
@@ -1563,6 +1598,7 @@ onBeforeUnmount(() => {
                 :model-value="node.preview || (node.previewError ? '' : 'Результат появится здесь')"
                 :highlight-syntax="Boolean(node.preview)"
                 readonly
+                :partial="Boolean(previewWindowNote(node))"
                 :label="`Результат блока ${node.title}`"
               />
               <p v-if="node.previewError" class="node-error">{{ node.previewError }}</p>
@@ -1599,13 +1635,14 @@ onBeforeUnmount(() => {
               <div v-else class="node-empty">Подключите источник данных</div>
               <div class="node-label-row step-result-label">
                 <span>Результат</span>
-                <small v-if="node.previewStats" class="node-ok">{{ node.previewStats.matched_items }} строк</small>
+                <small v-if="node.previewStats" class="node-ok">{{ node.previewStats.matched_items }} строк{{ previewWindowNote(node) }}</small>
               </div>
               <JsonCodeEditor
                 class="node-result-output node-step-preview"
                 :model-value="node.preview || (node.previewError ? '' : 'Результат появится здесь')"
                 :highlight-syntax="Boolean(node.preview)"
                 readonly
+                :partial="Boolean(previewWindowNote(node))"
                 :label="`Результат блока ${node.title}`"
               />
               <p v-if="node.previewError" class="node-error">{{ node.previewError }}</p>
@@ -1627,7 +1664,7 @@ onBeforeUnmount(() => {
               <div class="node-label-row step-result-label">
                 <span>Результат</span>
                 <small v-if="node.previewStats" class="node-ok">
-                  {{ node.previewStats.matched_items }} прошло · {{ node.previewStats.filtered_out }} отсеяно
+                  {{ node.previewStats.matched_items }} прошло · {{ node.previewStats.filtered_out }} отсеяно{{ previewWindowNote(node) }}
                 </small>
               </div>
               <JsonCodeEditor
@@ -1635,6 +1672,7 @@ onBeforeUnmount(() => {
                 :model-value="node.preview || (node.previewError ? '' : 'Результат появится здесь')"
                 :highlight-syntax="Boolean(node.preview)"
                 readonly
+                :partial="Boolean(previewWindowNote(node))"
                 :label="`Результат блока ${node.title}`"
               />
               <p v-if="node.previewError" class="node-error">{{ node.previewError }}</p>
@@ -1844,6 +1882,7 @@ onBeforeUnmount(() => {
               :language="inspectorInput.language"
               :highlight-syntax="inspectorHighlights(inspectorInput.language)"
               readonly
+              :partial="inspectorInput.truncated"
               :label="`Вход блока ${inspectedNode.title}`"
             />
             <div v-else class="node-inspector-empty" :class="{ 'is-error': inspectorInput.error }">
@@ -1877,6 +1916,7 @@ onBeforeUnmount(() => {
               :language="inspectorOutput.language"
               :highlight-syntax="inspectorHighlights(inspectorOutput.language)"
               readonly
+              :partial="inspectorOutput.truncated"
               :label="`Выход блока ${inspectedNode.title}`"
             />
             <div v-else class="node-inspector-empty" :class="{ 'is-error': inspectorOutput.error }">

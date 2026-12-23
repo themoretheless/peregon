@@ -98,6 +98,8 @@ enum EngineRequest {
     PreviewDataset {
         dataset_id: String,
         #[serde(default)]
+        offset: usize,
+        #[serde(default)]
         limit: Option<usize>,
     },
     ReleaseDatasets {
@@ -190,7 +192,11 @@ fn handle_request(request: EngineRequest) -> Value {
     match request {
         EngineRequest::TokenizeJson { source } => tokenize_json_response(&source),
         EngineRequest::ExecutePlan { plan } => plan::execute(plan),
-        EngineRequest::PreviewDataset { dataset_id, limit } => datasets::preview(&dataset_id, limit),
+        EngineRequest::PreviewDataset {
+            dataset_id,
+            offset,
+            limit,
+        } => datasets::preview(&dataset_id, offset, limit),
         EngineRequest::ReleaseDatasets { dataset_ids } => datasets::release(&dataset_ids),
         EngineRequest::Analyze {
             json,
@@ -591,7 +597,6 @@ fn analyze(input: &str, source_format: SourceFormat, csv_delimiter: &str) -> Val
 
     json!({
         "ok": true,
-        "formatted_json": serde_json::to_string_pretty(&value).unwrap_or_else(|_| input.to_owned()),
         "root_type": value_kind(&value),
         "array_paths": arrays,
     })

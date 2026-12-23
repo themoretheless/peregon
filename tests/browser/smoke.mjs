@@ -51,7 +51,65 @@ const scenarios = [
     ),
     outputs: { "output-4": "Москва", "output-5": "a@example.com" },
   },
+  {
+    name: "a large source is previewed by pages",
+    stored: snapshot(
+      [
+        node("source-1", "source", 80, {
+          sourceFormat: "json",
+          json: JSON.stringify(Array.from({ length: 5_000 }, (_, id) => ({ id }))),
+        }),
+        node("condition-2", "condition", 480, {
+          filterExpression: {
+            kind: "group",
+            operator: "and",
+            children: [{ kind: "condition", field: "id", quantifier: "one", operator: "greater_or_equal", value: "2500" }],
+          },
+        }),
+        output("output-3", 900, "flat"),
+      ],
+      [["source-1", "condition-2"], ["condition-2", "output-3"]],
+    ),
+    outputs: {},
+    check: checkLargeSource,
+  },
 ];
+
+/** A large source shows its first rows, loads more on request and still filters in full. */
+async function checkLargeSource(page) {
+  const card = (id) => page.locator(`[data-node-id="${id}"]`);
+  const output = () => card("output-3").locator('[aria-label="Результат блока"]').textContent();
+  await page.waitForFunction(
+    () => document.querySelector('[data-node-id="condition-2"]')?.textContent.includes("первые 100"),
+    undefined,
+    { timeout: TIMEOUT },
+  );
+  assert.equal((await output()).split("|").length, 2_500, "the output uses every row");
+
+  await card("condition-2").getByRole("button", { name: "Показать вход и выход" }).click();
+  const pane = page.locator(".node-inspector-pane").nth(1);
+  await pane.getByText("первые 100", { exact: true }).waitFor({ timeout: TIMEOUT });
+  await pane.getByRole("button", { name: "Копировать показанное" }).waitFor({ timeout: TIMEOUT });
+  for (const shown of ["первые 1100", "первые 2100"]) {
+    await pane.getByRole("button", { name: "Показать больше" }).click();
+    await pane.getByText(shown, { exact: true }).waitFor({ timeout: TIMEOUT });
+  }
+  await pane.getByRole("button", { name: "Показать больше" }).click();
+  await pane.locator(".is-truncated").waitFor({ state: "detached", timeout: TIMEOUT });
+  await pane.getByRole("button", { name: "Копировать всё" }).waitFor({ timeout: TIMEOUT });
+  const rows = JSON.parse(await pane.locator('[aria-label^="Выход блока"]').textContent());
+  assert.deepEqual(rows.map((row) => row.id), Array.from({ length: 2_500 }, (_, index) => 2_500 + index));
+
+  // Editing only the filter reuses the source the worker holds.
+  await card("condition-2").getByLabel("Значение условия").fill("4990");
+  await page.waitForFunction(
+    () => document.querySelector('[data-node-id="output-3"] [aria-label="Результат блока"]')
+      ?.textContent.split("|").length === 10,
+    undefined,
+    { timeout: TIMEOUT },
+  );
+  await page.getByText("1 из кэша").waitFor({ timeout: TIMEOUT });
+}
 
 const server = await preview({ preview: { port: 0, host: "127.0.0.1" }, logLevel: "error" });
 const executablePath = process.env.PEREGON_CHROME;
@@ -59,7 +117,7 @@ let browser;
 try {
   // An installed Chrome is enough, so the package downloads no browser of its own.
   browser = await chromium.launch(executablePath ? { executablePath } : { channel: "chrome" });
-  for (const { name, stored, outputs } of scenarios) {
+  for (const { name, stored, outputs, check } of scenarios) {
     const context = await browser.newContext({ viewport: { width: 1600, height: 900 } });
     const page = await context.newPage();
     const problems = [];
@@ -95,6 +153,7 @@ try {
         assert.fail(`${name}: ${id} shows ${JSON.stringify(value)}, expected ${JSON.stringify(expected)}\n${card}`);
       });
     }
+    await check?.(page);
     assert.deepEqual(problems, [], name);
     await context.close();
     console.log(`ok - ${name}`);

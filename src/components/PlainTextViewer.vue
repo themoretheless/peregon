@@ -4,6 +4,8 @@ import { countLines, gutterText } from "./json-code-editor-policy.ts";
 
 const props = defineProps<{
   value: string;
+  /** The value is only the beginning of the data, so copying says so. */
+  partial?: boolean;
   label: string;
 }>();
 
@@ -46,10 +48,10 @@ async function copyAll() {
       <span>Текст · {{ lineCount }} строк</span>
       <button
         type="button"
-        title="Копировать весь текст"
+        :title="partial ? 'Копировать показанные строки' : 'Копировать весь текст'"
         @pointerdown.stop
         @click.stop="copyAll"
-      >{{ copied ? "Скопировано" : "Копировать всё" }}</button>
+      >{{ copied ? "Скопировано" : partial ? "Копировать показанное" : "Копировать всё" }}</button>
     </div>
     <pre ref="gutter" class="plain-text-gutter" aria-hidden="true">{{ lineNumbers }}</pre>
     <pre

@@ -3,7 +3,7 @@ import { performance } from "node:perf_hooks";
 
 import { initSync, process_request } from "../src/generated/peregon_engine/peregon_engine.js";
 import { computeExecutePlanStepCacheKey } from "../src/runtime/cache-key.ts";
-import { buildExecutionPlanRequest } from "../src/runtime/index.ts";
+import { buildExecutionPlanRequest, PREVIEW_ROWS } from "../src/runtime/index.ts";
 
 const ROWS = 16_000;
 const ITERATIONS = 7;
@@ -55,7 +55,7 @@ const planFor = (seed, conditions) => buildExecutionPlanRequest({
     { id: "a", from: { nodeId: "source", port: "records" }, to: { nodeId: "filter", port: "records" } },
     { id: "b", from: { nodeId: "filter", port: "matched" }, to: { nodeId: "out", port: "records" } },
   ],
-});
+}, { previewLimit: PREVIEW_ROWS });
 
 const median = (values) => [...values].sort((left, right) => left - right)[Math.floor(values.length / 2)];
 const execute = (request) => {

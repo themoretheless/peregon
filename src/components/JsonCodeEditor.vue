@@ -23,6 +23,8 @@ const props = defineProps<{
   readonly?: boolean;
   language?: string;
   highlightSyntax?: boolean;
+  /** The value is only the beginning of the data, so copying says so. */
+  partial?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -217,10 +219,10 @@ function handleKeydown(event: KeyboardEvent) {
       <div class="json-editor-actions">
         <button
           type="button"
-          title="Копировать весь текст"
+          :title="partial ? 'Копировать показанные строки' : 'Копировать весь текст'"
           @pointerdown.stop
           @click.stop="copyAll"
-        >{{ copied ? "Скопировано" : "Копировать всё" }}</button>
+        >{{ copied ? "Скопировано" : partial ? "Копировать показанное" : "Копировать всё" }}</button>
         <button
           v-if="!readonly"
           type="button"

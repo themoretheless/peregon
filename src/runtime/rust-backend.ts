@@ -39,13 +39,13 @@ export interface RuntimeBackend {
   readonly sessionId: string;
   supports(request: ExecutePlanRequest): boolean;
   execute(request: ExecutePlanRequest, signal?: AbortSignal): AsyncIterable<NodeResult>;
-  preview(ref: RuntimeDatasetRef, limit: number): Promise<RuntimePreview>;
+  preview(ref: RuntimeDatasetRef, limit: number, offset?: number): Promise<RuntimePreview>;
   release(refs: readonly RuntimeDatasetRef[]): Promise<void>;
 }
 
 /**
- * Datasets a finished run no longer references. Equal node outputs share one
- * content-addressed id, so residency is decided per id rather than per node.
+ * Datasets a finished run no longer references. Nodes that share rows share one
+ * id, so residency is decided per id rather than per node.
  */
 export const selectStaleDatasets = (
   previous: readonly RuntimeDatasetRef[],
@@ -58,6 +58,21 @@ export const selectStaleDatasets = (
     seen.add(ref.datasetId);
     return true;
   });
+};
+
+/** Leaves out the text of sources the engine already holds. */
+const withoutHeldSources = (
+  request: ExecutePlanRequest,
+  held: ReadonlySet<string>,
+): ExecutePlanRequest => {
+  const isHeld = (step: ExecutePlanStep) => step.node_type === "source" && held.has(step.cache_key);
+  if (!request.plan.steps.some(isHeld)) return request;
+  const steps = request.plan.steps.map((step): ExecutePlanStep => {
+    if (step.node_type !== "source" || !isHeld(step)) return step;
+    const { data: _held, ...config } = step.config;
+    return { ...step, config };
+  });
+  return { ...request, plan: { ...request.plan, steps } };
 };
 
 const SUPPORTED_NODE_TYPES = new Set(["source", "filter", "project", "sink"]);
@@ -118,6 +133,8 @@ export class RustWasmBackend implements RuntimeBackend {
   readonly id = "rust-wasm";
   readonly sessionId = createSessionId();
   private readonly client: RuntimeBackendClient;
+  /** Cache keys of the sources the engine kept after the latest plan. */
+  private heldSources: ReadonlySet<string> = new Set();
 
   constructor(client: RuntimeBackendClient) {
     this.client = client;
@@ -133,8 +150,17 @@ export class RustWasmBackend implements RuntimeBackend {
   }
 
   /** Runs a plan and returns the raw wire response the UI renders directly. */
-  run(request: ExecutePlanRequest): Promise<TimedResponse<ExecutePlanResponse>> {
-    return this.client.request<ExecutePlanResponse>(request);
+  async run(request: ExecutePlanRequest): Promise<TimedResponse<ExecutePlanResponse>> {
+    const compact = withoutHeldSources(request, this.heldSources);
+    let reply = await this.client.request<ExecutePlanResponse>(compact);
+    // A restarted worker or another plan in between leaves the engine without it.
+    if (compact !== request
+      && reply.response.diagnostics.some((issue) => issue.code === "source_not_retained")) {
+      reply = await this.client.request<ExecutePlanResponse>(request);
+    }
+    this.heldSources = new Set(request.plan.steps.flatMap((step) =>
+      step.node_type === "source" && reply.response.nodes[step.node_id]?.ok ? [step.cache_key] : []));
+    return reply;
   }
 
   /**
@@ -155,17 +181,17 @@ export class RustWasmBackend implements RuntimeBackend {
     return {
       datasetId: dataset.dataset_id,
       kind: valueKind(dataset.kind),
-      contentHash: dataset.content_hash,
       backendId: this.id,
       sessionId: this.sessionId,
     };
   }
 
-  async preview(ref: RuntimeDatasetRef, limit: number): Promise<RuntimePreview> {
+  async preview(ref: RuntimeDatasetRef, limit: number, offset = 0): Promise<RuntimePreview> {
     this.assertOwnRef(ref);
     const reply = await this.client.request<PreviewDatasetResponse>({
       action: "preview_dataset",
       dataset_id: ref.datasetId,
+      offset,
       limit,
     });
     if (!reply.response.ok) throw new Error(reply.response.error.message);
