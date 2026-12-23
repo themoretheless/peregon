@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { listPreviewContent, previewContent } from "../src/runtime/preview-content.ts";
+import { appendPreviewText, listPreviewContent, previewContent } from "../src/runtime/preview-content.ts";
 
 const result = (preview) => ({
   ok: true,
@@ -49,4 +49,13 @@ test("each rendering answers for itself and repeats are free", () => {
   assert.equal(previewContent(shared), JSON.stringify(["a", "b"], null, 2));
   assert.equal(listPreviewContent(shared), "a\nb");
   assert.equal(previewContent(shared), JSON.stringify(["a", "b"], null, 2));
+});
+
+test("pages of text join into the text of all rows", () => {
+  const rows = [{ id: 1, tags: ["a"] }, { id: 2 }, 3];
+  const text = (value) => JSON.stringify(value, null, 2);
+  for (let split = 0; split <= rows.length; split += 1) {
+    assert.equal(appendPreviewText(text(rows.slice(0, split)), text(rows.slice(split))), text(rows));
+  }
+  assert.equal(appendPreviewText(undefined, text(rows)), undefined);
 });

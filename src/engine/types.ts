@@ -169,6 +169,8 @@ export interface PreviewDatasetSuccess {
   dataset_id: string;
   kind: string;
   items: unknown[];
+  /** The same rows as pretty JSON, digit for digit. */
+  text: string;
   total_items: number;
   truncated: boolean;
 }

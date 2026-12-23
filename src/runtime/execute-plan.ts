@@ -169,6 +169,8 @@ export interface ExecutePlanNodeResult {
   readonly ok: boolean;
   readonly cached: boolean;
   readonly preview: readonly JsonValue[];
+  /** `preview` as pretty JSON, digit for digit. */
+  readonly preview_text?: string;
   /**
    * True when the node has more rows than `previewLimit`; the rest is read from
    * `dataset` page by page.

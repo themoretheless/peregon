@@ -200,6 +200,7 @@ test("preview resolves own refs and rejects foreign ones", async () => {
       dataset_id: "ds-abc",
       kind: "records",
       items: [{ id: "A1" }, { id: "B2" }],
+      text: "[A1, B2]",
       total_items: 2,
       truncated: false,
     };
@@ -208,7 +209,9 @@ test("preview resolves own refs and rejects foreign ones", async () => {
   const ref = backend.datasetRef({ dataset_id: "ds-abc", kind: "records" });
 
   const sample = await backend.preview(ref, 500, 100);
-  assert.deepEqual(sample, { items: [{ id: "A1" }, { id: "B2" }], totalItems: 2, truncated: false });
+  assert.deepEqual(sample, {
+    items: [{ id: "A1" }, { id: "B2" }], text: "[A1, B2]", totalItems: 2, truncated: false,
+  });
 
   await assert.rejects(() => backend.preview({ ...ref, backendId: "duckdb-wasm" }, 10));
   await assert.rejects(() => backend.preview({ ...ref, sessionId: "another-session" }, 10));

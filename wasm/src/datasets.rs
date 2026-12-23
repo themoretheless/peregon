@@ -144,6 +144,12 @@ pub(crate) fn retain(dataset_id: &str) -> bool {
     })
 }
 
+/// Writes rows the way the interface shows them. Numbers keep their digits and
+/// objects their field order, which reading the rows as JavaScript values loses.
+pub(crate) fn rows_text(rows: &[Value]) -> String {
+    serde_json::to_string_pretty(rows).unwrap_or_default()
+}
+
 /// Returns one page of a stored dataset in the engine response shape.
 pub(crate) fn preview(dataset_id: &str, offset: usize, limit: Option<usize>) -> Value {
     let limit = limit.unwrap_or(DEFAULT_PREVIEW_LIMIT).min(MAX_PREVIEW_LIMIT);
@@ -157,6 +163,7 @@ pub(crate) fn preview(dataset_id: &str, offset: usize, limit: Option<usize>) -> 
             "ok": true,
             "dataset_id": dataset_id,
             "kind": entry.kind,
+            "text": rows_text(&items),
             "items": items,
             "total_items": entry.items.len(),
             "truncated": entry.items.len() > offset.saturating_add(limit),
@@ -185,7 +192,7 @@ pub(crate) fn text(dataset_id: &str, format: TextFormat) -> Value {
             return not_resident();
         };
         let text = match format {
-            TextFormat::Json => serde_json::to_string_pretty(&entry.items[..]).unwrap_or_default(),
+            TextFormat::Json => rows_text(&entry.items),
             TextFormat::Lines => entry
                 .items
                 .iter()

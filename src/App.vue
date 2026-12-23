@@ -26,7 +26,7 @@ import {
   type ExecutePlanResponse,
 } from "./runtime/execute-plan.ts";
 import { createLatestRunner, editPause } from "./runtime/latest-runner.ts";
-import { listPreviewContent, previewContent } from "./runtime/preview-content.ts";
+import { appendPreviewText, listPreviewContent, previewContent } from "./runtime/preview-content.ts";
 import { createSnapshotWriter } from "./pipeline/storage.ts";
 import {
   FILTER_OPERATORS,
@@ -110,6 +110,7 @@ interface InspectorPane {
 
 interface ExpandedPreview {
   items: JsonValue[];
+  text?: string;
   totalItems: number;
   truncated: boolean;
 }
@@ -293,9 +294,14 @@ function previewItemsFor(nodeId: string | undefined, result: ExecutePlanNodeResu
   return expanded?.items ?? result?.preview ?? [];
 }
 
+function previewTextFor(nodeId: string | undefined, result: ExecutePlanNodeResult | undefined): string | undefined {
+  const expanded = nodeId ? expandedPreviews[nodeId] : undefined;
+  return expanded ? expanded.text : result?.preview_text;
+}
+
 function resultContentForNode(node: FlowNode | undefined, stepId: string, result: ExecutePlanNodeResult | undefined) {
   if (!result) return "";
-  const rows = { preview: previewItemsFor(stepId, result) };
+  const rows = { preview: previewItemsFor(stepId, result), preview_text: previewTextFor(stepId, result) };
   return node?.kind === "source" && node.sourceFormat === "list"
     ? listPreviewContent(rows)
     : previewContent(rows);
@@ -366,6 +372,7 @@ async function expandNodePreview(nodeId: string) {
   expandingNodes[nodeId] = true;
   try {
     const shown = previewItemsFor(nodeId, result);
+    const shownText = previewTextFor(nodeId, result);
     const sample = await runtimeBackend.preview(
       runtimeBackend.datasetRef(result.dataset),
       PREVIEW_PAGE_ROWS,
@@ -375,6 +382,7 @@ async function expandNodePreview(nodeId: string) {
     if (executionResults[nodeId] !== result) return;
     expandedPreviews[nodeId] = {
       items: [...shown, ...sample.items],
+      text: appendPreviewText(shownText, sample.text),
       totalItems: sample.totalItems,
       truncated: sample.truncated,
     };

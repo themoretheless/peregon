@@ -199,6 +199,7 @@ export class RustWasmBackend implements RuntimeBackend {
     if (!reply.response.ok) throw new Error(reply.response.error.message);
     return {
       items: reply.response.items as JsonValue[],
+      text: reply.response.text,
       totalItems: reply.response.total_items,
       truncated: reply.response.truncated,
     };
@@ -269,6 +270,7 @@ export class RustWasmBackend implements RuntimeBackend {
         preview: {
           // The wire and contract JsonValue shapes differ only in readonly depth.
           items: [...result.preview] as JsonValue[],
+          ...(result.preview_text === undefined ? {} : { text: result.preview_text }),
           totalItems: result.stats.output_items,
           truncated: result.preview_truncated,
         },

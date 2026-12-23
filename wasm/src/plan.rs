@@ -367,6 +367,7 @@ pub(crate) fn execute(plan: ExecutionPlan) -> Value {
                 schema: outcome.schema,
             },
         );
+        add_preview_text(&mut outcome.response);
         nodes.insert(node_id, outcome.response);
     }
 
@@ -428,6 +429,17 @@ fn execute_step_cached(
 fn set_cached(response: &mut Value, cached: bool) {
     if let Some(object) = response.as_object_mut() {
         object.insert("cached".to_owned(), Value::Bool(cached));
+    }
+}
+
+/// Written for the reply only: the cache would otherwise keep the rows twice.
+fn add_preview_text(response: &mut Value) {
+    let Some(rows) = response.get("preview").and_then(Value::as_array) else {
+        return;
+    };
+    let text = super::datasets::rows_text(rows);
+    if let Some(object) = response.as_object_mut() {
+        object.insert("preview_text".to_owned(), Value::String(text));
     }
 }
 

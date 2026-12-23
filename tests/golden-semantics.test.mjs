@@ -6,6 +6,7 @@ import test from "node:test";
 
 import { initSync, process_request } from "../src/generated/peregon_engine/peregon_engine.js";
 import { buildExecutionPlanRequest } from "../src/runtime/index.ts";
+import { appendPreviewText, previewContent } from "../src/runtime/preview-content.ts";
 
 initSync({
   module: await readFile(
@@ -322,4 +323,15 @@ test("the text of a dataset holds every row digit for digit", () => {
   const { dataset_id } = Object.values(response.nodes)[0].dataset;
   const text = (format) => JSON.parse(process_request(JSON.stringify({ action: "dataset_text", dataset_id, format }))).text;
   assert.equal(text("json"), '[\n  {\n    "v": 12345678901234567890123\n  },\n  {\n    "v": []\n  }\n]');
+});
+
+test("a preview shows long numbers and the field order of the source", () => {
+  const rows = ['{"b":9007199254740993,"1":1.50}', '{"b":-0.1000000000000000055,"1":[]}'];
+  const { node } = run(json(`[${rows.join(",")}]`));
+  const shown = '[\n  {\n    "b": 9007199254740993,\n    "1": 1.50\n  },\n  {\n    "b": -0.1000000000000000055,\n    "1": []\n  }\n]';
+  assert.equal(previewContent(node), shown);
+  const page = (offset, limit) => JSON.parse(process_request(JSON.stringify({
+    action: "preview_dataset", dataset_id: node.dataset.dataset_id, offset, limit,
+  }))).text;
+  assert.equal(appendPreviewText(page(0, 1), page(1, 1)), shown);
 });

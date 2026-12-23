@@ -52,6 +52,19 @@ const scenarios = [
     outputs: { "output-4": "Москва", "output-5": "a@example.com" },
   },
   {
+    name: "a preview shows long numbers in full",
+    stored: snapshot(
+      [
+        node("source-1", "source", 80, { sourceFormat: "json", json: '[{"v":9007199254740993}]' }),
+        node("fields-2", "fields", 480, { selectedPath: "", selectedFields: ["v"] }),
+        output("output-3", 900, "flat"),
+      ],
+      [["source-1", "fields-2"], ["fields-2", "output-3"]],
+    ),
+    outputs: { "output-3": "9007199254740993" },
+    check: checkLongNumber,
+  },
+  {
     name: "a large source is previewed by pages",
     stored: snapshot(
       [
@@ -74,6 +87,17 @@ const scenarios = [
     check: checkLargeSource,
   },
 ];
+
+/** A number JavaScript would round looks the same on the card and in the inspector. */
+async function checkLongNumber(page) {
+  const card = page.locator('[data-node-id="fields-2"]');
+  await card.locator(".node-step-preview").getByText("9007199254740993").first().waitFor({ timeout: TIMEOUT });
+  await card.getByRole("button", { name: "Показать вход и выход" }).click();
+  for (const index of [0, 1]) {
+    await page.locator(".node-inspector-pane").nth(index).getByText("9007199254740993").first()
+      .waitFor({ timeout: TIMEOUT });
+  }
+}
 
 /** A large source shows its first rows, loads more on request and still filters in full. */
 async function checkLargeSource(page) {

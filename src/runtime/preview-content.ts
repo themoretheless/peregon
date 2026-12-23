@@ -2,6 +2,8 @@ import type { JsonValue } from "../graph-v2/model.ts";
 
 interface PreviewRows {
   readonly preview: readonly JsonValue[];
+  /** The rows as the engine wrote them, with every digit of long numbers. */
+  readonly preview_text?: string;
 }
 
 // The same result is rendered by both the node card and the inspector within one
@@ -30,7 +32,16 @@ function memoized(
 
 /** Renders a record preview the way the node card and the inspector show it. */
 export function previewContent(result: PreviewRows | undefined): string {
-  return memoized(asRecords, result, (value) => JSON.stringify(value.preview, null, 2));
+  return result?.preview_text ?? memoized(asRecords, result, (value) => JSON.stringify(value.preview, null, 2));
+}
+
+/** Puts the text of the next page after the text already shown. */
+export function appendPreviewText(shown: string | undefined, page: string | undefined): string | undefined {
+  if (shown === undefined || page === undefined) return undefined;
+  if (shown === "[]") return page;
+  if (page === "[]") return shown;
+  // Both are pretty arrays: "[\n" + rows + "\n]".
+  return `${shown.slice(0, -2)},\n${page.slice(2)}`;
 }
 
 /**

@@ -142,6 +142,8 @@ export interface RuntimePreview {
    * the runtime dataset store either way.
    */
   items: JsonValue[];
+  /** `items` as pretty JSON; keeps digits that a JavaScript number cannot hold. */
+  text?: string;
   totalItems: number;
   truncated: boolean;
 }
