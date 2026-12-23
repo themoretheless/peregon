@@ -9,11 +9,14 @@ import {
 } from "@peregon/syntax-engine";
 import {
   canBuildSyntaxSnapshot,
+  countLines,
   dominantEol,
   exceedsHighlightTokenLimit,
+  gutterText,
   withEditorEol,
   type EditorEol,
 } from "./json-code-editor-policy.ts";
+import { useCopyText, type FullText } from "./copy-text.ts";
 
 const props = defineProps<{
   modelValue?: string;
@@ -21,6 +24,10 @@ const props = defineProps<{
   readonly?: boolean;
   language?: string;
   highlightSyntax?: boolean;
+  /** The value is only the beginning of the data. */
+  partial?: boolean;
+  /** Loads the whole text for copying; without it a partial value copies as shown. */
+  fullText?: FullText;
 }>();
 
 const emit = defineEmits<{
@@ -31,8 +38,6 @@ const textarea = ref<HTMLTextAreaElement | null>(null);
 const highlight = ref<HTMLElement | null>(null);
 const readonlyContent = ref<HTMLElement | null>(null);
 const gutter = ref<HTMLElement | null>(null);
-const copied = ref(false);
-let copiedTimer: ReturnType<typeof setTimeout> | undefined;
 const requestedLanguage = () => props.language ?? "json";
 const languageProblem = (language = requestedLanguage()) => syntaxEngine.get(language)
   ? ""
@@ -41,15 +46,13 @@ let activeLanguage = syntaxEngine.get(requestedLanguage())?.id ?? "json";
 const languageLabel = computed(() => syntaxEngine.get(requestedLanguage())?.name ?? "JSON");
 const formatError = ref(languageProblem());
 let currentValue = props.modelValue ?? "";
+const { copy, copyLabel, copyTitle } = useCopyText(() => currentValue, props);
 let eolConvention: EditorEol = dominantEol(currentValue);
 let contentRevision = 1;
 let syntaxDocument: SyntaxDocument<unknown> | null = null;
 const renderedValue = shallowRef(currentValue);
 const textareaValue = computed(() => withEditorEol(renderedValue.value, "\n"));
-const lineNumbers = computed(() => Array.from(
-  { length: Math.max(1, textareaValue.value.split("\n").length) },
-  (_, index) => index + 1,
-));
+const lineNumbers = computed(() => gutterText(countLines(textareaValue.value)));
 const lines = shallowRef<readonly TokenizedLine[]>([]);
 const renderSyntax = ref(false);
 const largeFileMode = ref(false);
@@ -132,26 +135,6 @@ function syncScroll() {
   if (gutter.value) gutter.value.scrollTop = scroller.scrollTop;
 }
 
-async function copyAll() {
-  if (navigator.clipboard?.writeText) {
-    await navigator.clipboard.writeText(currentValue);
-  } else {
-    const fallback = document.createElement("textarea");
-    fallback.value = currentValue;
-    fallback.style.position = "fixed";
-    fallback.style.opacity = "0";
-    document.body.append(fallback);
-    fallback.select();
-    document.execCommand("copy");
-    fallback.remove();
-  }
-  copied.value = true;
-  if (copiedTimer) clearTimeout(copiedTimer);
-  copiedTimer = setTimeout(() => {
-    copied.value = false;
-  }, 1400);
-}
-
 const invalidTokens = new WeakMap<TokenizedLine, ReadonlySet<number>>();
 
 function invalidTokenIndexes(line: TokenizedLine): ReadonlySet<number> {
@@ -218,10 +201,10 @@ function handleKeydown(event: KeyboardEvent) {
       <div class="json-editor-actions">
         <button
           type="button"
-          title="Копировать весь текст"
+          :title="copyTitle"
           @pointerdown.stop
-          @click.stop="copyAll"
-        >{{ copied ? "Скопировано" : "Копировать всё" }}</button>
+          @click.stop="copy"
+        >{{ copyLabel }}</button>
         <button
           v-if="!readonly"
           type="button"
@@ -231,10 +214,7 @@ function handleKeydown(event: KeyboardEvent) {
         >Форматировать</button>
       </div>
     </div>
-    <pre ref="gutter" class="json-code-gutter" aria-hidden="true"><span
-      v-for="number in lineNumbers"
-      :key="number"
-    >{{ number }}</span></pre>
+    <pre ref="gutter" class="json-code-gutter" aria-hidden="true">{{ lineNumbers }}</pre>
     <pre
       v-if="readonly"
       ref="readonlyContent"

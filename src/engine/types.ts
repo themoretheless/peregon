@@ -49,7 +49,13 @@ export type EngineRequest =
   | {
       action: "preview_dataset";
       dataset_id: string;
+      offset?: number;
       limit?: number;
+    }
+  | {
+      action: "dataset_text";
+      dataset_id: string;
+      format?: DatasetTextFormat;
     }
   | {
       action: "release_datasets";
@@ -99,7 +105,6 @@ export type EngineRequest =
 
 export interface AnalyzeSuccess {
   ok: true;
-  formatted_json: string;
   root_type: string;
   array_paths: ArrayInfo[];
 }
@@ -163,10 +168,19 @@ export interface PreviewDatasetSuccess {
   ok: true;
   dataset_id: string;
   kind: string;
-  content_hash: string;
   items: unknown[];
+  /** The same rows as pretty JSON, digit for digit. */
+  text: string;
   total_items: number;
   truncated: boolean;
+}
+
+/** Pretty JSON, or one value per line the way a plain list is shown. */
+export type DatasetTextFormat = "json" | "lines";
+
+export interface DatasetTextSuccess {
+  ok: true;
+  text: string;
 }
 
 export interface ReleaseDatasetsSuccess {
@@ -181,6 +195,7 @@ export interface EngineFailure {
 
 export type AnalyzeResponse = AnalyzeSuccess | EngineFailure;
 export type PreviewDatasetResponse = PreviewDatasetSuccess | EngineFailure;
+export type DatasetTextResponse = DatasetTextSuccess | EngineFailure;
 export type ReleaseDatasetsResponse = ReleaseDatasetsSuccess | EngineFailure;
 export type FilterPreviewResponse = FilterPreviewSuccess | EngineFailure;
 export type TransformResponse = TransformSuccess | EngineFailure;

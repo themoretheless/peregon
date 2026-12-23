@@ -5,7 +5,9 @@ use std::collections::HashSet;
 use themoretheless_tokenizer::{tokenize_json, TokenKind};
 use wasm_bindgen::prelude::*;
 
+mod clock;
 mod datasets;
+mod documents;
 mod plan;
 
 #[derive(Debug, Deserialize, Clone, Copy, Default)]
@@ -16,7 +18,7 @@ enum FilterMode {
     Any,
 }
 
-#[derive(Debug, Deserialize, Clone, Copy, Default)]
+#[derive(Debug, Deserialize, Clone, Copy, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum SourceFormat {
     #[default]
@@ -97,7 +99,14 @@ enum EngineRequest {
     PreviewDataset {
         dataset_id: String,
         #[serde(default)]
+        offset: usize,
+        #[serde(default)]
         limit: Option<usize>,
+    },
+    DatasetText {
+        dataset_id: String,
+        #[serde(default)]
+        format: datasets::TextFormat,
     },
     ReleaseDatasets {
         dataset_ids: Vec<String>,
@@ -189,13 +198,18 @@ fn handle_request(request: EngineRequest) -> Value {
     match request {
         EngineRequest::TokenizeJson { source } => tokenize_json_response(&source),
         EngineRequest::ExecutePlan { plan } => plan::execute(plan),
-        EngineRequest::PreviewDataset { dataset_id, limit } => datasets::preview(&dataset_id, limit),
+        EngineRequest::PreviewDataset {
+            dataset_id,
+            offset,
+            limit,
+        } => datasets::preview(&dataset_id, offset, limit),
+        EngineRequest::DatasetText { dataset_id, format } => datasets::text(&dataset_id, format),
         EngineRequest::ReleaseDatasets { dataset_ids } => datasets::release(&dataset_ids),
         EngineRequest::Analyze {
             json,
             source_format,
             csv_delimiter,
-        } => analyze(&json, source_format, &csv_delimiter),
+        } => analyze(json, source_format, csv_delimiter),
         EngineRequest::FilterPreview {
             json,
             path,
@@ -573,8 +587,8 @@ fn csv_scalar(raw: &str) -> Value {
     Value::String(raw.to_owned())
 }
 
-fn analyze(input: &str, source_format: SourceFormat, csv_delimiter: &str) -> Value {
-    let value = match parse_input(input, source_format, csv_delimiter) {
+fn analyze(input: String, source_format: SourceFormat, csv_delimiter: String) -> Value {
+    let value = match parse_input(&input, source_format, &csv_delimiter) {
         Ok(value) => value,
         Err(problem) => {
             return error_response(
@@ -587,11 +601,12 @@ fn analyze(input: &str, source_format: SourceFormat, csv_delimiter: &str) -> Val
 
     let mut arrays = Vec::new();
     collect_arrays(&value, "", "$", &mut arrays);
+    let root_type = value_kind(&value);
+    documents::remember(input, source_format, csv_delimiter, value);
 
     json!({
         "ok": true,
-        "formatted_json": serde_json::to_string_pretty(&value).unwrap_or_else(|_| input.to_owned()),
-        "root_type": value_kind(&value),
+        "root_type": root_type,
         "array_paths": arrays,
     })
 }
@@ -602,7 +617,11 @@ fn collect_arrays(value: &Value, pointer: &str, label: &str, output: &mut Vec<Va
             output.push(array_info(items, pointer, label));
         }
         Value::Object(object) => {
-            for (key, child) in object {
+            // The first array is the default one, so its choice must not depend on
+            // where the document happens to mention it.
+            let mut children: Vec<_> = object.iter().collect();
+            children.sort_unstable_by_key(|(key, _)| *key);
+            for (key, child) in children {
                 let escaped = key.replace('~', "~0").replace('/', "~1");
                 let next_pointer = format!("{pointer}/{escaped}");
                 let next_label = if label == "$" {
@@ -833,9 +852,8 @@ fn format_template(
                 Some(Value::Null) | None => {
                     *empty_values += 1;
                     if !skip_empty {
-                        push_value(
+                        push_literal(
                             template.replace("{value}", ""),
-                            delimiter,
                             unique,
                             &mut seen,
                             &mut values,
@@ -852,9 +870,8 @@ fn format_template(
                     if raw.is_empty() && skip_empty {
                         *empty_values += 1;
                     } else {
-                        push_value(
+                        push_literal(
                             template.replace("{value}", &raw),
-                            delimiter,
                             unique,
                             &mut seen,
                             &mut values,
@@ -1166,25 +1183,34 @@ fn compare_numbers(actual: &serde_json::Number, expected: &str) -> Option<Orderi
     if let (Some(actual), Some(expected)) = (actual.as_i64(), expected.as_i64()) {
         return Some(actual.cmp(&expected));
     }
-    if let (Some(actual), Some(expected)) = (actual.as_u64(), expected.as_u64()) {
-        return Some(actual.cmp(&expected));
-    }
-    if let (Some(actual), Some(expected)) = (actual.as_i64(), expected.as_u64()) {
-        return Some(if actual < 0 {
-            Ordering::Less
-        } else {
-            (actual as u64).cmp(&expected)
-        });
-    }
-    if let (Some(actual), Some(expected)) = (actual.as_u64(), expected.as_i64()) {
-        return Some(if expected < 0 {
-            Ordering::Greater
-        } else {
-            actual.cmp(&(expected as u64))
-        });
+    if let Some(ordering) = compare_integer_digits(actual.as_str(), expected.as_str()) {
+        return Some(ordering);
     }
 
     actual.as_f64()?.partial_cmp(&expected.as_f64()?)
+}
+
+/// Compares integers of any length. JSON allows no leading zeros, so the longer
+/// one is further from zero.
+fn compare_integer_digits(left: &str, right: &str) -> Option<Ordering> {
+    let split = |text: &str| -> Option<(bool, usize)> {
+        let negative = text.starts_with('-');
+        let start = usize::from(negative);
+        text[start..]
+            .bytes()
+            .all(|byte| byte.is_ascii_digit())
+            .then_some((negative, start))
+    };
+    let (left_negative, left_start) = split(left)?;
+    let (right_negative, right_start) = split(right)?;
+    let (left, right) = (&left[left_start..], &right[right_start..]);
+    let distance = left.len().cmp(&right.len()).then_with(|| left.cmp(right));
+    Some(match (left_negative, right_negative) {
+        (false, false) => distance,
+        (true, true) => distance.reverse(),
+        (true, false) => Ordering::Less,
+        (false, true) => Ordering::Greater,
+    })
 }
 
 fn expected_string(value: &str) -> String {
@@ -1196,6 +1222,15 @@ fn filter_text(value: &Value) -> String {
         Value::String(text) => text.to_owned(),
         _ => value_to_text(value),
     }
+}
+
+/// Template output is literal: the template itself decides on quoting, so
+/// CSV-style escaping would turn `"{value}"` into `"""A"""`.
+fn push_literal(text: String, unique: bool, seen: &mut HashSet<String>, values: &mut Vec<String>) {
+    if unique && !seen.insert(text.clone()) {
+        return;
+    }
+    values.push(text);
 }
 
 fn push_value(

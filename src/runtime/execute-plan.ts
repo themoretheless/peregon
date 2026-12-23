@@ -40,7 +40,8 @@ export interface PlanFilterCondition {
 }
 
 export interface SourceStepConfig {
-  readonly data: string;
+  /** Left out only on the wire, when the engine still holds this source. */
+  readonly data?: string;
   readonly format: PlanSourceFormat;
   readonly path: string;
   readonly csv_delimiter: string;
@@ -141,6 +142,8 @@ export interface ExecutePlanNodeStats {
   readonly skipped_items: number;
   readonly empty_values?: number;
   readonly values?: number;
+  /** Wall time this run spent producing the node; a cache hit reports the lookup. */
+  readonly duration_ms?: number;
 }
 
 export interface ExecutePlanFieldSchema {
@@ -154,24 +157,24 @@ export interface ExecutePlanRecordSchema {
   readonly fields: readonly ExecutePlanFieldSchema[];
 }
 
-export interface ExecutePlanValueVectorSchema {
-  readonly kind: "value-vector";
-  readonly value_type: "string";
-}
-
-export type ExecutePlanDataSchema = ExecutePlanRecordSchema | ExecutePlanValueVectorSchema;
+export type ExecutePlanDataSchema = ExecutePlanRecordSchema;
 
 /** Wire-shape dataset reference; the session/backend identity is added client-side. */
 export interface ExecutePlanDatasetRef {
   readonly dataset_id: string;
   readonly kind: string;
-  readonly content_hash: string;
 }
 
 export interface ExecutePlanNodeResult {
   readonly ok: boolean;
   readonly cached: boolean;
   readonly preview: readonly JsonValue[];
+  /** `preview` as pretty JSON, digit for digit. */
+  readonly preview_text?: string;
+  /**
+   * True when the node has more rows than `previewLimit`; the rest is read from
+   * `dataset` page by page.
+   */
   readonly preview_truncated: boolean;
   /** Present when the full node output is retained in the backend dataset store. */
   readonly dataset?: ExecutePlanDatasetRef | null;
@@ -365,13 +368,40 @@ const sinkConfig = (
   };
 };
 
-// «Без лимита» для wasm32: usize там 32-битный, поэтому максимум — u32::MAX.
-const UNLIMITED_PREVIEW = 0xffff_ffff;
+/** Rows of every node the app asks for with a run; more are loaded on demand. */
+export const PREVIEW_ROWS = 100;
 
+/**
+ * The preview window used when a caller asks for no particular one: every row.
+ *
+ * It is a concrete number rather than `Infinity` because the plan crosses a
+ * JSON boundary into `usize`, and `usize` is 32 bits on wasm32 — anything wider
+ * fails to deserialize instead of meaning "everything".
+ */
+export const UNLIMITED_PREVIEW = 0xffff_ffff;
+
+/**
+ * A preview window is a row count, so only a finite, non-negative number says
+ * anything. Everything else (NaN, negatives, omitted) means "no window asked
+ * for" and yields the full preview; silently returning an empty one instead
+ * would look like a node that produced nothing.
+ */
 const clampPreviewLimit = (value: number | undefined): number =>
-  Number.isFinite(value)
-    ? Math.max(0, Math.min(UNLIMITED_PREVIEW, Math.trunc(value as number)))
+  Number.isFinite(value) && (value as number) >= 0
+    ? Math.min(UNLIMITED_PREVIEW, Math.trunc(value as number))
     : UNLIMITED_PREVIEW;
+
+/**
+ * Keys of the sources in the latest plan. Hashing a source reads its whole text,
+ * while an edit elsewhere in the graph leaves that text the very same string.
+ */
+let latestSourceKeys: readonly { readonly config: SourceStepConfig; readonly key: string }[] = [];
+
+const sameSource = (left: SourceStepConfig, right: SourceStepConfig): boolean =>
+  left.format === right.format
+  && left.path === right.path
+  && left.csv_delimiter === right.csv_delimiter
+  && left.data === right.data;
 
 /**
  * Compiles a validated Graph v2 snapshot into the stable snake_case wire shape
@@ -392,6 +422,7 @@ export const buildExecutionPlanRequest = (
   const legacyById = new Map((options.legacyNodes ?? []).map((node) => [node.id, node]));
   const steps: ExecutePlanStep[] = [];
   const cacheKeysByNodeId = new Map<string, string>();
+  const sourceKeys: { config: SourceStepConfig; key: string }[] = [];
 
   const cacheKey = (step: Omit<ExecutePlanStepBase, "cache_key"> & {
     readonly node_type: ExecutePlanStep["node_type"];
@@ -409,7 +440,9 @@ export const buildExecutionPlanRequest = (
 
     if (definition.category === "source") {
       const base = { node_id: node.id, node_type: "source" as const, config: sourceConfig(node, config) };
-      const key = cacheKey(base);
+      const key = latestSourceKeys.find((known) => sameSource(known.config, base.config))?.key
+        ?? cacheKey(base);
+      sourceKeys.push({ config: base.config, key });
       steps.push({ ...base, cache_key: key });
       cacheKeysByNodeId.set(node.id, key);
       continue;
@@ -451,6 +484,7 @@ export const buildExecutionPlanRequest = (
     }
   }
 
+  latestSourceKeys = sourceKeys;
   return {
     action: "execute_plan",
     plan: {

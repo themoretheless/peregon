@@ -113,6 +113,21 @@ test("source data changes invalidate the source and every descendant branch", ()
   assert.notEqual(next.sibling, original.sibling);
 });
 
+test("a remembered source key equals a computed one for every setting", () => {
+  const graphs = ["/stores", "/other"].flatMap((arrayPath) => [",", ";"].flatMap((csvDelimiter) =>
+    ["[]", "[1]"].map((text) => {
+      const graph = baseGraph();
+      graph.nodes[0].config = { text, arrayPath, csvDelimiter };
+      return graph;
+    })));
+  const sourceStep = (graph) => buildExecutionPlanRequest(graph).plan.steps[0];
+  for (const graph of [...graphs, ...graphs.toReversed()]) {
+    for (const step of [sourceStep(graph), sourceStep(graph)]) {
+      assert.equal(step.cache_key, computeExecutePlanStepCacheKey({ node_type: "source", config: step.config }));
+    }
+  }
+});
+
 test("middle condition changes invalidate only that node and its descendants", () => {
   const original = cacheKeys(baseGraph());
   const changed = baseGraph();
@@ -163,4 +178,28 @@ test("runtime and visual state never participates in direct step key computation
     computeExecutePlanStepCacheKey(polluted, "parent-key"),
     computeExecutePlanStepCacheKey(clean, "parent-key"),
   );
+});
+
+test("cache keys equal a reference 64-bit FNV-1a over the canonical identity", () => {
+  const reference = (value) => {
+    let hash = 0xcbf29ce484222325n;
+    for (const byte of new TextEncoder().encode(value)) {
+      hash = BigInt.asUintN(64, (hash ^ BigInt(byte)) * 0x100000001b3n);
+    }
+    return hash.toString(16).padStart(16, "0");
+  };
+
+  for (const data of ["", "a", "Москва 😀", "\u0000ÿ", "x".repeat(5_000), JSON.stringify(baseGraph())]) {
+    const config = { data };
+    const identity = stableSerializeForCache({
+      salt: `peregon:execute-plan-step:${EXECUTE_PLAN_CACHE_VERSION}`,
+      node_type: "source",
+      config,
+      input: null,
+    });
+    assert.equal(
+      computeExecutePlanStepCacheKey({ node_type: "source", config }),
+      `${EXECUTE_PLAN_CACHE_VERSION}-${reference(identity)}`,
+    );
+  }
 });

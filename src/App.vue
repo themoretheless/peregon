@@ -6,6 +6,8 @@ import {
   onMounted,
   reactive,
   ref,
+  shallowReactive,
+  shallowRef,
   watch,
 } from "vue";
 import { JsonEngineClient } from "./engine/client";
@@ -15,86 +17,64 @@ import PlainTextViewer from "./components/PlainTextViewer.vue";
 import {
   BUILTIN_NODE_REGISTRY,
   preflightConnection,
-  validateGraph,
-  type GraphDocument,
-  type GraphNode,
   type JsonValue,
 } from "./graph-v2";
 import {
   buildExecutionPlanRequest,
+  PREVIEW_ROWS,
   type ExecutePlanNodeResult,
   type ExecutePlanResponse,
 } from "./runtime/execute-plan.ts";
+import { createLatestRunner, editPause } from "./runtime/latest-runner.ts";
+import { appendPreviewText, listPreviewContent, previewContent } from "./runtime/preview-content.ts";
+import { createSnapshotWriter } from "./pipeline/storage.ts";
+import {
+  FILTER_OPERATORS,
+  LIBRARY_BLOCKS,
+  NODE_META,
+  PIPELINE_PRESETS,
+  SAMPLE_CSV,
+  SAMPLE_JSON,
+  SAMPLE_LIST,
+  searchBlocks,
+  type BlockDefinition,
+} from "./flow/catalog.ts";
+import {
+  createPipelineV2,
+  createStoredPipeline,
+  parsePipelineFile,
+  parseStoredPipeline,
+  type PipelineState,
+} from "./flow/document.ts";
+import {
+  graphV2InputPort,
+  graphV2OutputPort,
+  normalizePipelineTitle,
+  toGraphV2,
+  type FlowEdge,
+  type FlowNode,
+  type LoadedPipeline,
+  type NodeKind,
+} from "./flow/model.ts";
+import { splitBySourcePath } from "./flow/source-paths.ts";
 import { RustWasmBackend, selectStaleDatasets } from "./runtime/rust-backend.ts";
 import type { RuntimeDatasetRef } from "./runtime/contracts.ts";
 import { inputFieldsForNode, outputFieldsForNode } from "./runtime/schema-state.ts";
 import {
   createUiFilterGroup,
-  filterExpressionToUi,
-  legacyConditionsToUiExpression,
-  type UiFilterExpression,
 } from "./runtime/filter-ui.ts";
-import { normalizeFilterExpression } from "./runtime/filter-expression.ts";
-import { PIPELINE_FORMAT, decodePipelineV2, encodePipelineV2, type PipelineFileV2 } from "./pipeline/model.ts";
-import { migratePipelineFile } from "./pipeline/migrate.ts";
+import { encodePipelineV2 } from "./pipeline/model.ts";
 import type {
   AnalyzeResponse,
   AnalyzeSuccess,
-  FilterCondition,
-  FilterMode,
-  FilterOperator,
   OutputFormat,
   SourceFormat,
-  TimedResponse,
-  TransformResponse,
   TransformSuccess,
 } from "./engine/types";
 import { FlowSurfaceRenderer, type SurfaceEdge } from "./graph/webgpu";
 
-type NodeKind = "source" | "fields" | "condition" | "output";
 type PortDirection = "input" | "output";
 type Theme = "light" | "dark";
-
-interface UiCondition extends FilterCondition {
-  id: number;
-}
-
-interface FlowNode {
-  id: string;
-  kind: NodeKind;
-  title: string;
-  x: number;
-  y: number;
-  json?: string;
-  sourceFormat?: SourceFormat;
-  csvDelimiter?: string;
-  csvIncludeHeader?: boolean;
-  csvQuoteAll?: boolean;
-  selectedPath?: string;
-  selectedFields?: string[];
-  conditions?: UiCondition[];
-  filterMode?: FilterMode;
-  filterExpression?: UiFilterExpression;
-  delimiter?: string;
-  outputFormat?: OutputFormat;
-  xmlRoot?: string;
-  xmlRow?: string;
-  tableName?: string;
-  valueTemplate?: string;
-  stripOuterQuotes?: boolean;
-  output?: string;
-  stats?: TransformSuccess | null;
-  preview?: string;
-  previewStats?: TransformSuccess | null;
-  previewError?: string;
-  error?: string;
-}
-
-interface FlowEdge {
-  id: string;
-  from: string;
-  to: string;
-}
 
 interface EdgeVisual extends FlowEdge {
   path: string;
@@ -103,28 +83,10 @@ interface EdgeVisual extends FlowEdge {
 }
 
 interface CacheEntry<T> {
-  signature: string;
+  data: string;
+  settings: string;
   response: T;
   engineVersion: string;
-}
-
-interface BlockDefinition {
-  key: string;
-  kind: NodeKind;
-  format?: SourceFormat;
-  outputFormat?: OutputFormat;
-  label: string;
-  eyebrow: string;
-  icon: string;
-  color: string;
-  keywords: string;
-}
-
-interface LoadedPipeline {
-  title?: string;
-  view: { panX: number; panY: number; zoom: number };
-  nodes: FlowNode[];
-  edges: FlowEdge[];
 }
 
 const PIPELINE_STORAGE_KEY = "peregon-pipeline-state-v1";
@@ -139,53 +101,25 @@ interface InspectorPane {
   shownCount?: number;
   /** Node whose retained dataset can be loaded beyond the inline preview. */
   expandNodeId?: string;
+  /** Step whose whole text the pane copies. */
+  copyStepId?: string;
+  /** Pre-formatted execution time of the node that produced this pane. */
+  duration?: string;
   error?: string;
 }
 
 interface ExpandedPreview {
   items: JsonValue[];
+  text?: string;
   totalItems: number;
   truncated: boolean;
 }
 
-const SAMPLE_JSON = `{
-  "stores": [
-    {
-      "id": "A-101",
-      "name": "Москва 4-10",
-      "locality": "Москва",
-      "state": 1
-    },
-    {
-      "id": "B-204",
-      "name": "Белгород-2",
-      "locality": "Белгород",
-      "state": 1
-    },
-    {
-      "id": "K-307",
-      "name": "Курск-1",
-      "locality": "Курск",
-      "state": 0
-    }
-  ]
-}`;
-
-const SAMPLE_CSV = `id,name,locality,state
-A-101,Москва 4-10,Москва,1
-B-204,Белгород-2,Белгород,1
-K-307,Курск-1,Курск,0`;
-
-const SAMPLE_LIST = `"000D3A23B0DC80D811E68F98E099F565",
-"000D3A22FA54A81611EB145B4F1E2FEB",
-"000D3A21DA51A81211E9DC4536C21386"`;
-
-const NODE_META: Record<NodeKind, { label: string; eyebrow: string; icon: string; color: string }> = {
-  source: { label: "Данные", eyebrow: "Источник", icon: "{ }", color: "#6557d9" },
-  fields: { label: "Поля", eyebrow: "Проекция", icon: "⌗", color: "#367fbb" },
-  condition: { label: "Условие", eyebrow: "Фильтрация", icon: "ƒ", color: "#159288" },
-  output: { label: "Результат", eyebrow: "Выход", icon: "→", color: "#d06a35" },
-};
+/** Formats a node's own execution time; browsers coarsen sub-millisecond values. */
+function formatNodeDuration(durationMs: number | undefined): string | undefined {
+  if (durationMs === undefined) return undefined;
+  return durationMs < 1 ? "<1 мс" : `${Math.round(durationMs)} мс`;
+}
 
 const VERSION_INFO = __PEREGON_VERSION_INFO__;
 const VERSION_GROUPS = [
@@ -207,142 +141,18 @@ const VERSION_GROUPS = [
   },
 ] as const;
 
-const LIBRARY_BLOCKS: BlockDefinition[] = [
-  { key: "json", kind: "source", format: "json", label: "JSON", eyebrow: "Источник", icon: "{ }", color: "#6557d9", keywords: "json данные источник" },
-  { key: "csv", kind: "source", format: "csv", label: "CSV", eyebrow: "Источник", icon: "CSV", color: "#8b5fbf", keywords: "csv таблица данные источник" },
-  { key: "list", kind: "source", format: "list", label: "Список", eyebrow: "Источник", icon: "≡", color: "#8b5fbf", keywords: "список строки текст без json значения" },
-  { key: "fields", kind: "fields", label: "Поля", eyebrow: "Проекция", icon: "⌗", color: "#367fbb", keywords: "поля выбрать оставить проекция" },
-  { key: "condition", kind: "condition", label: "Условие", eyebrow: "Фильтрация", icon: "ƒ", color: "#159288", keywords: "условие фильтр отбор where" },
-  { key: "flat", kind: "output", outputFormat: "flat", label: "Плоский список", eyebrow: "Выход", icon: "→", color: "#d06a35", keywords: "текст строка список через запятую" },
-  { key: "template-output", kind: "output", outputFormat: "template", label: "По шаблону", eyebrow: "Преобразование", icon: "{x}", color: "#d06a35", keywords: "шаблон префикс суффикс 0x преобразовать перегон" },
-  { key: "json-output", kind: "output", outputFormat: "json", label: "JSON", eyebrow: "Выход", icon: "{ }", color: "#d06a35", keywords: "json результат экспорт выход" },
-  { key: "csv-output", kind: "output", outputFormat: "csv", label: "CSV конвертер", eyebrow: "Конвертация", icon: "CSV", color: "#d06a35", keywords: "json в csv конвертация таблица результат экспорт выход" },
-  { key: "xml-output", kind: "output", outputFormat: "xml", label: "XML конвертер", eyebrow: "Конвертация", icon: "XML", color: "#b75a73", keywords: "json в xml конвертация разметка результат экспорт выход" },
-  { key: "sql-output", kind: "output", outputFormat: "sql", label: "SQL INSERT", eyebrow: "Выход", icon: "SQL", color: "#d06a35", keywords: "sql insert база запрос результат экспорт" },
-];
-
-const FILTER_OPERATORS: Array<{ value: FilterOperator; label: string }> = [
-  { value: "equal", label: "равно" },
-  { value: "not_equal", label: "не равно" },
-  { value: "greater_than", label: "больше" },
-  { value: "greater_or_equal", label: "не меньше" },
-  { value: "less_than", label: "меньше" },
-  { value: "less_or_equal", label: "не больше" },
-  { value: "contains", label: "содержит" },
-  { value: "starts_with", label: "начинается с" },
-  { value: "ends_with", label: "заканчивается на" },
-  { value: "exists", label: "существует" },
-  { value: "not_exists", label: "отсутствует" },
-];
-
-function createPresetPipeline(title: string, sourceFormat: SourceFormat, sourceText: string, outputFormat: OutputFormat): LoadedPipeline {
-  return {
-    title,
-    view: { panX: 0, panY: 0, zoom: 0.8 },
-    nodes: [
-      {
-        id: "source-1",
-        kind: "source",
-        title: sourceFormat === "csv" ? "CSV-данные" : sourceFormat === "list" ? "Список" : "Данные магазинов",
-        x: 80,
-        y: 190,
-        json: sourceText,
-        sourceFormat,
-        csvDelimiter: ",",
-      },
-      {
-        id: "fields-1",
-        kind: "fields",
-        title: "Выбрать поля",
-        x: 865,
-        y: 135,
-        selectedPath: "/stores",
-        selectedFields: ["name"],
-      },
-      {
-        id: "condition-1",
-        kind: "condition",
-        title: "Только активные",
-        x: 480,
-        y: 115,
-        filterMode: "all",
-        conditions: [{ id: 1, field: "state", operator: "equal", value: "1" }],
-        filterExpression: createUiFilterGroup("and", "state"),
-      },
-      {
-        id: "output-1",
-        kind: "output",
-        title: outputFormat === "json" ? "JSON результат" : "Плоский список",
-        x: 1280,
-        y: 180,
-        delimiter: ", ",
-        csvDelimiter: ",",
-        csvIncludeHeader: true,
-        csvQuoteAll: false,
-        outputFormat,
-        xmlRoot: "rows",
-        xmlRow: "row",
-        tableName: "stores",
-        output: "",
-        stats: null,
-      },
-    ],
-    edges: [
-      { id: "edge-1", from: "source-1", to: "condition-1" },
-      { id: "edge-2", from: "condition-1", to: "fields-1" },
-      { id: "edge-3", from: "fields-1", to: "output-1" },
-    ],
-  };
-}
-
-function createEmptyPipeline(title: string): LoadedPipeline {
-  return {
-    title,
-    view: { panX: 0, panY: 0, zoom: 0.8 },
-    nodes: [{
-      id: "source-1",
-      kind: "source",
-      title: "Новые данные",
-      x: 80,
-      y: 190,
-      json: "[]",
-      sourceFormat: "json",
-      csvDelimiter: ",",
-    }],
-    edges: [],
-  };
-}
-
-const PIPELINE_PRESETS = [
-  {
-    id: "stores",
-    title: "Магазины",
-    description: "JSON + фильтр + плоский список",
-    build: () => createPresetPipeline("Обработка магазинов", "json", SAMPLE_JSON, "flat"),
-  },
-  {
-    id: "csv-active",
-    title: "CSV активных",
-    description: "CSV + поля + JSON-выход",
-    build: () => createPresetPipeline("CSV активных", "csv", SAMPLE_CSV, "json"),
-  },
-  {
-    id: "blank",
-    title: "Пустой холст",
-    description: "Начать с нуля",
-    build: () => createEmptyPipeline("Пустой холст"),
-  },
-];
-
-const initialPipeline = createPresetPipeline("Обработка магазинов", "json", SAMPLE_JSON, "flat");
+const initialPipeline = PIPELINE_PRESETS[0].build();
 const nodes = ref<FlowNode[]>(initialPipeline.nodes);
 const edges = ref<FlowEdge[]>(initialPipeline.edges);
 const pipelineTitle = ref(initialPipeline.title ?? "Обработка магазинов");
 
 const analyses = reactive<Record<string, AnalyzeSuccess | undefined>>({});
-const executionResults = reactive<Record<string, ExecutePlanNodeResult | undefined>>({});
-const executionResponse = ref<ExecutePlanResponse | null>(null);
-const expandedPreviews = reactive<Record<string, ExpandedPreview | undefined>>({});
+// Results are replaced whole, never patched in place, and now carry every row
+// of a preview. Keeping them shallow means reading one does not proxy the rows
+// and does not register a dependency per field walked while serializing.
+const executionResults = shallowReactive<Record<string, ExecutePlanNodeResult | undefined>>({});
+const executionResponse = shallowRef<ExecutePlanResponse | null>(null);
+const expandedPreviews = shallowReactive<Record<string, ExpandedPreview | undefined>>({});
 const expandingNodes = reactive<Record<string, boolean>>({});
 const board = ref<HTMLElement | null>(null);
 const surface = ref<HTMLCanvasElement | null>(null);
@@ -368,6 +178,8 @@ const theme = ref<Theme>("light");
 let client: JsonEngineClient | null = null;
 let runtimeBackend: RustWasmBackend | null = null;
 let retainedDatasets: RuntimeDatasetRef[] = [];
+// Written together with executionResults, which is what the inspector tracks.
+let inputSteps: ReadonlyMap<string, string> = new Map();
 let renderer: FlowSurfaceRenderer | null = null;
 let resizeObserver: ResizeObserver | null = null;
 let renderFrame = 0;
@@ -379,8 +191,6 @@ let nextConditionId = 2;
 let noticeTimer: number | undefined;
 let connectionDrag: { fromId: string; startX: number; startY: number; moved: boolean } | null = null;
 const analysisCache = new Map<string, CacheEntry<AnalyzeResponse>>();
-const outputCache = new Map<string, CacheEntry<TransformResponse>>();
-const previewCache = new Map<string, CacheEntry<TransformResponse>>();
 
 type Gesture =
   | { type: "pan"; startX: number; startY: number; originX: number; originY: number }
@@ -391,13 +201,30 @@ let suppressNodeClickId = "";
 let suppressNodeClickTimer: number | undefined;
 
 const zoomLabel = computed(() => `${Math.round(zoom.value * 100)}%`);
+const textRevisions = new Map<string, { text: string | undefined; revision: number }>();
+let lastTextRevision = 0;
+
+/** Stands in for a source text in the signature, which would otherwise copy it. */
+function textRevision(nodeId: string, text: string | undefined): number {
+  const known = textRevisions.get(nodeId);
+  if (known && known.text === text) return known.revision;
+  lastTextRevision += 1;
+  textRevisions.set(nodeId, { text, revision: lastTextRevision });
+  return lastTextRevision;
+}
+
+function forgetRemovedTexts() {
+  const present = new Set(nodes.value.map((node) => node.id));
+  for (const nodeId of textRevisions.keys()) if (!present.has(nodeId)) textRevisions.delete(nodeId);
+}
+
 const executionSignature = computed(() =>
   JSON.stringify({
     edges: edges.value.map(({ from, to }) => [from, to]),
     nodes: nodes.value.map((node) => ({
       id: node.id,
       kind: node.kind,
-      json: node.json,
+      text: textRevision(node.id, node.json),
       sourceFormat: node.sourceFormat,
       csvDelimiter: node.csvDelimiter,
       csvIncludeHeader: node.csvIncludeHeader,
@@ -426,11 +253,6 @@ const geometrySignature = computed(() =>
     edges: edges.value,
   }),
 );
-const persistSignature = computed(() => JSON.stringify({
-  title: pipelineTitle.value,
-  execution: executionSignature.value,
-  geometry: geometrySignature.value,
-}));
 
 function applyTheme(nextTheme: Theme) {
   theme.value = nextTheme;
@@ -467,26 +289,22 @@ function nodeById(id: string) {
 
 const inspectedNode = computed(() => nodeById(inspectedNodeId.value));
 
-function listPreviewContent(items: readonly JsonValue[]) {
-  return items.flatMap((item) => {
-    if (typeof item === "string") return [item];
-    if (typeof item !== "object" || item === null || Array.isArray(item)) return [];
-    const value = (item as Readonly<Record<string, unknown>>).value;
-    return typeof value === "string" ? [value] : [];
-  }).join("\n");
-}
-
 function previewItemsFor(nodeId: string | undefined, result: ExecutePlanNodeResult | undefined): readonly JsonValue[] {
   const expanded = nodeId ? expandedPreviews[nodeId] : undefined;
   return expanded?.items ?? result?.preview ?? [];
 }
 
-function resultContentForNode(node: FlowNode | undefined, result: ExecutePlanNodeResult | undefined) {
+function previewTextFor(nodeId: string | undefined, result: ExecutePlanNodeResult | undefined): string | undefined {
+  const expanded = nodeId ? expandedPreviews[nodeId] : undefined;
+  return expanded ? expanded.text : result?.preview_text;
+}
+
+function resultContentForNode(node: FlowNode | undefined, stepId: string, result: ExecutePlanNodeResult | undefined) {
   if (!result) return "";
-  const items = previewItemsFor(node?.id, result);
+  const rows = { preview: previewItemsFor(stepId, result), preview_text: previewTextFor(stepId, result) };
   return node?.kind === "source" && node.sourceFormat === "list"
-    ? listPreviewContent(items)
-    : JSON.stringify(items, null, 2);
+    ? listPreviewContent(rows)
+    : previewContent(rows);
 }
 
 function paneTruncationFor(nodeId: string | undefined, result: ExecutePlanNodeResult | undefined) {
@@ -498,16 +316,39 @@ function paneTruncationFor(nodeId: string | undefined, result: ExecutePlanNodeRe
 }
 
 function expandableNodeId(nodeId: string | undefined): string | undefined {
-  if (!nodeId || expandedPreviews[nodeId]) return undefined;
+  if (!nodeId) return undefined;
   const result = executionResults[nodeId];
-  return result?.ok && result.dataset && result.preview_truncated ? nodeId : undefined;
+  return result?.ok && result.dataset && paneTruncationFor(nodeId, result).truncated ? nodeId : undefined;
 }
 
-const FULL_PREVIEW_LIMIT = 1000;
+const fullTexts = new Map<string, () => Promise<string>>();
+
+/** Copies every row of a step from the engine, whatever part of it is shown. */
+function fullTextFor(stepId: string | undefined, language = "json") {
+  if (!stepId || !executionResults[stepId]?.dataset) return undefined;
+  // One function per step, so that a new render does not look like a change.
+  const key = `${language}:${stepId}`;
+  const known = fullTexts.get(key);
+  if (known) return known;
+  const load = async () => {
+    const dataset = executionResults[stepId]?.dataset;
+    if (!dataset || !runtimeBackend) throw new Error("Данные блока недоступны");
+    return runtimeBackend.text(runtimeBackend.datasetRef(dataset), language === "list" ? "lines" : "json");
+  };
+  fullTexts.set(key, load);
+  return load;
+}
+
+/** Tells on a card that its preview shows only the beginning. */
+function previewWindowNote(node: FlowNode) {
+  return (node.previewStats?.matched_items ?? 0) > PREVIEW_ROWS ? ` · первые ${PREVIEW_ROWS}` : "";
+}
+
+const PREVIEW_PAGE_ROWS = 1000;
 
 /**
  * Frees datasets the finished run stopped referencing. Releasing after the run
- * keeps content-addressed ids that both runs produce alive; datasets from a run
+ * keeps ids that both runs reference alive; datasets from a run
  * superseded mid-flight are reclaimed by the backend's own LRU instead.
  */
 function releaseStaleDatasets(nextRefs: readonly RuntimeDatasetRef[]) {
@@ -526,13 +367,22 @@ function datasetRefsFrom(response: ExecutePlanResponse): RuntimeDatasetRef[] {
 }
 
 async function expandNodePreview(nodeId: string) {
-  const dataset = executionResults[nodeId]?.dataset;
-  if (!dataset || !runtimeBackend || expandingNodes[nodeId]) return;
+  const result = executionResults[nodeId];
+  if (!result?.dataset || !runtimeBackend || expandingNodes[nodeId]) return;
   expandingNodes[nodeId] = true;
   try {
-    const sample = await runtimeBackend.preview(runtimeBackend.datasetRef(dataset), FULL_PREVIEW_LIMIT);
+    const shown = previewItemsFor(nodeId, result);
+    const shownText = previewTextFor(nodeId, result);
+    const sample = await runtimeBackend.preview(
+      runtimeBackend.datasetRef(result.dataset),
+      PREVIEW_PAGE_ROWS,
+      shown.length,
+    );
+    // The graph ran again meanwhile, so these rows belong to an older result.
+    if (executionResults[nodeId] !== result) return;
     expandedPreviews[nodeId] = {
-      items: [...sample.items],
+      items: [...shown, ...sample.items],
+      text: appendPreviewText(shownText, sample.text),
       totalItems: sample.totalItems,
       truncated: sample.truncated,
     };
@@ -551,6 +401,7 @@ function resultError(result: ExecutePlanNodeResult | undefined) {
 
 function clearExecutionResults() {
   executionResponse.value = null;
+  inputSteps = new Map();
   for (const nodeId of Object.keys(executionResults)) delete executionResults[nodeId];
   for (const nodeId of Object.keys(expandedPreviews)) delete expandedPreviews[nodeId];
 }
@@ -573,19 +424,22 @@ function inspectorInputFor(node: FlowNode): InspectorPane {
     };
   }
 
-  const upstreamResult = executionResults[edge.from];
+  // The feeding step is a copy of the block when branches read different arrays.
+  const upstreamStepId = inputSteps.get(node.id) ?? edge.from;
+  const upstreamResult = executionResults[upstreamStepId];
   const upstreamNode = nodeById(edge.from);
   const ownResult = executionResults[node.id];
-  const truncation = paneTruncationFor(upstreamNode?.id, upstreamResult);
+  const truncation = paneTruncationFor(upstreamStepId, upstreamResult);
   return {
-    content: upstreamResult?.ok ? resultContentForNode(upstreamNode, upstreamResult) : "",
+    content: upstreamResult?.ok ? resultContentForNode(upstreamNode, upstreamStepId, upstreamResult) : "",
     language: upstreamNode?.kind === "source" && upstreamNode.sourceFormat === "list" ? "list" : "json",
     emptyMessage: upstreamResult
       ? "На входе нет строк"
       : isRunning.value ? "Вычисляю вход…" : "Запустите граф, чтобы увидеть вход",
     itemCount: ownResult?.stats.input_items ?? upstreamResult?.stats.output_items,
     ...truncation,
-    expandNodeId: expandableNodeId(upstreamNode?.id),
+    expandNodeId: expandableNodeId(upstreamStepId),
+    copyStepId: upstreamStepId,
     error: resultError(upstreamResult),
   };
 }
@@ -606,7 +460,7 @@ function inspectorOutputFor(node: FlowNode): InspectorPane {
   }
 
   return {
-    content: result?.ok ? resultContentForNode(node, result) : "",
+    content: result?.ok ? resultContentForNode(node, node.id, result) : "",
     language: node.kind === "source" && node.sourceFormat === "list" ? "list" : "json",
     emptyMessage: result?.ok
       ? "На выходе нет строк"
@@ -614,6 +468,8 @@ function inspectorOutputFor(node: FlowNode): InspectorPane {
     itemCount: result?.stats.output_items,
     ...paneTruncationFor(node.id, result),
     expandNodeId: expandableNodeId(node.id),
+    copyStepId: node.id,
+    duration: result?.ok ? formatNodeDuration(result.stats.duration_ms) : undefined,
     error,
   };
 }
@@ -650,49 +506,6 @@ function handleNodeCardClick(event: MouseEvent, node: FlowNode) {
     if (textarea && !textarea.readOnly) return;
   }
   openNodeInspector(node);
-}
-
-function graphV2Type(node: FlowNode): string {
-  if (node.kind === "source") return `source.${node.sourceFormat ?? "json"}`;
-  if (node.kind === "fields") return "transform.project";
-  if (node.kind === "condition") return "transform.filter";
-  return `sink.${node.outputFormat ?? "flat"}`;
-}
-
-function graphV2OutputPort(node: FlowNode): string {
-  if (node.kind === "source") return node.sourceFormat === "list" ? "values" : "records";
-  return "matched";
-}
-
-function graphV2InputPort(node: FlowNode): string {
-  return node.kind === "output" && node.outputFormat === "template" ? "values" : "records";
-}
-
-function toGraphV2(graphNodes = nodes.value, graphEdges = edges.value): GraphDocument {
-  return {
-    version: 2,
-    id: "current-pipeline",
-    revision: 1,
-    nodes: graphNodes.map((node): GraphNode => ({
-      id: node.id,
-      type: graphV2Type(node),
-      version: 1,
-      position: { x: node.x, y: node.y },
-      config: {},
-    })),
-    connections: graphEdges.map((edge) => {
-      const source = graphNodes.find((node) => node.id === edge.from);
-      const target = graphNodes.find((node) => node.id === edge.to);
-      return {
-        id: edge.id,
-        from: { nodeId: edge.from, port: source ? graphV2OutputPort(source) : "records" },
-        to: {
-          nodeId: edge.to,
-          port: target ? graphV2InputPort(target) : "records",
-        },
-      };
-    }),
-  };
 }
 
 function incomingEdges(nodeId: string) {
@@ -773,39 +586,10 @@ function nodeSchemaText(node: FlowNode) {
   return `Вход: ${input.length} → выход: ${fieldCount(output.length)}`;
 }
 
-function requiresValue(operator: FilterOperator) {
-  return operator !== "exists" && operator !== "not_exists";
-}
-
 function initializeOutputFormat(node: FlowNode) {
   if (node.outputFormat !== "template") return;
   if (!node.valueTemplate || node.valueTemplate === "{value}") node.valueTemplate = "0x{value}";
   if (!node.delimiter || node.delimiter === ", ") node.delimiter = ",\n";
-}
-
-function compatibleBlocks(node: FlowNode) {
-  if (node.kind === "source" && node.sourceFormat === "list") {
-    return LIBRARY_BLOCKS.filter((block) => block.key === "template-output");
-  }
-  const allowedKeys = node.kind === "source"
-    ? ["fields", "flat", "template-output", "json-output", "csv-output", "xml-output", "sql-output"]
-    : node.kind === "fields" || node.kind === "condition"
-      ? ["condition", "flat", "template-output", "json-output", "csv-output", "xml-output", "sql-output"]
-      : [];
-  return LIBRARY_BLOCKS.filter((block) => allowedKeys.includes(block.key));
-}
-
-function continuationBlocks(node: FlowNode) {
-  const query = continuationQuery.value.trim().toLocaleLowerCase("ru");
-  const blocks = compatibleBlocks(node);
-  if (!query) return blocks;
-  const stopWords = new Set(["хочу", "нужно", "надо", "добавить", "добавь", "блок", "сделать", "получить", "вывести", "создать", "после", "для", "через"]);
-  const tokens = query.split(/[^\p{L}\p{N}]+/u).filter((token) => token.length > 1 && !stopWords.has(token));
-  if (!tokens.length) return blocks;
-  return blocks.filter((block) => {
-    const searchable = `${block.label} ${block.eyebrow} ${block.keywords}`.toLocaleLowerCase("ru");
-    return tokens.every((token) => searchable.includes(token) || searchable.includes(token.slice(0, 5)));
-  });
 }
 
 async function toggleContinuation(nodeId: string) {
@@ -898,7 +682,7 @@ function addContinuation(originNode: FlowNode, block: BlockDefinition) {
 }
 
 function addFirstContinuation(originNode: FlowNode) {
-  const first = continuationBlocks(originNode)[0];
+  const first = searchBlocks(originNode, continuationQuery.value)[0];
   if (first) addContinuation(originNode, first);
 }
 
@@ -907,7 +691,6 @@ function removeNode(id: string) {
   edges.value = edges.value.filter((edge) => edge.from !== id && edge.to !== id);
   delete analyses[id];
   analysisCache.delete(id);
-  outputCache.delete(id);
   if (selectedNodeId.value === id) selectedNodeId.value = "";
   if (inspectedNodeId.value === id) closeNodeInspector();
   if (connectingFrom.value === id) connectingFrom.value = "";
@@ -947,7 +730,7 @@ function connectNodes(fromId: string, toId: string) {
     return;
   }
   const candidateId = `edge-${nextEdgeId}`;
-  const preflight = preflightConnection(toGraphV2(), BUILTIN_NODE_REGISTRY, {
+  const preflight = preflightConnection(toGraphV2(nodes.value, edges.value), BUILTIN_NODE_REGISTRY, {
     id: candidateId,
     from: { nodeId: fromId, port: graphV2OutputPort(source) },
     to: { nodeId: toId, port: graphV2InputPort(target) },
@@ -1024,23 +807,6 @@ function toggleField(node: FlowNode, field: string) {
   node.selectedFields = selected.includes(field)
     ? selected.filter((name) => name !== field)
     : [...selected, field];
-}
-
-function addCondition(node: FlowNode) {
-  const fields = availableConditionFields(node.id);
-  node.conditions = [
-    ...(node.conditions ?? []),
-    {
-      id: nextConditionId++,
-      field: fields.find((field) => field.name === "state")?.name ?? fields[0]?.name ?? "state",
-      operator: "equal",
-      value: "1",
-    },
-  ];
-}
-
-function removeCondition(node: FlowNode, conditionId: number) {
-  node.conditions = (node.conditions ?? []).filter((condition) => condition.id !== conditionId);
 }
 
 function startNodeDrag(event: PointerEvent, node: FlowNode) {
@@ -1157,67 +923,6 @@ function resetGraph() {
   window.location.reload();
 }
 
-function pipelineNodeConfig(node: FlowNode): Record<string, import("./graph-v2").JsonValue> {
-  if (node.kind === "source") {
-    const downstreamFields = nodes.value.find(
-      (candidate) => candidate.kind === "fields"
-        && collectAncestors(candidate.id).some((ancestor) => ancestor.id === node.id),
-    );
-    return {
-      title: node.title,
-      text: node.json ?? "",
-      arrayPath: node.sourceFormat === "list" ? "" : downstreamFields?.selectedPath ?? node.selectedPath ?? "",
-      ...(node.sourceFormat === "csv"
-        ? { delimiter: node.csvDelimiter ?? ",", includeHeader: true }
-        : {}),
-    };
-  }
-  if (node.kind === "fields") {
-    return { title: node.title, fields: node.selectedFields ?? [] };
-  }
-  if (node.kind === "condition") {
-    const expression = node.filterExpression ? normalizeFilterExpression(node.filterExpression) : null;
-    return {
-      title: node.title,
-      ...(expression ? { expression } : {}),
-    } as unknown as Record<string, import("./graph-v2").JsonValue>;
-  }
-  return {
-    title: node.title,
-    format: node.outputFormat ?? "flat",
-    delimiter: node.delimiter ?? ", ",
-    skipEmpty: true,
-    unique: false,
-    csvDelimiter: node.csvDelimiter ?? ",",
-    csvIncludeHeader: node.csvIncludeHeader !== false,
-    csvQuoteAll: node.csvQuoteAll === true,
-    xmlRoot: node.xmlRoot ?? "rows",
-    xmlRow: node.xmlRow ?? "row",
-    tableName: node.tableName ?? "result",
-    valueTemplate: node.valueTemplate ?? "{value}",
-    stripOuterQuotes: node.stripOuterQuotes !== false,
-  };
-}
-
-function normalizePipelineTitle(value: unknown): string {
-  if (typeof value !== "string") return "Обработка магазинов";
-  const trimmed = value.trim();
-  return trimmed || "Обработка магазинов";
-}
-
-function sanitizePersistedNode(node: FlowNode): FlowNode {
-  const {
-    output: _output,
-    stats: _stats,
-    preview: _preview,
-    previewStats: _previewStats,
-    previewError: _previewError,
-    error: _error,
-    ...rest
-  } = node;
-  return rest as FlowNode;
-}
-
 function clearPersistedPipeline() {
   if (typeof window === "undefined") return;
   try {
@@ -1236,109 +941,41 @@ function readPersistedPipelineRaw(): string | null {
   }
 }
 
-function createPipelineV2(): PipelineFileV2 {
-  const graph = toGraphV2();
+function currentPipeline(): PipelineState {
   return {
-    format: PIPELINE_FORMAT,
-    version: 2,
-    savedAt: new Date().toISOString(),
-    metadata: { name: normalizePipelineTitle(pipelineTitle.value) },
-    view: {
-      x: panX.value,
-      y: panY.value,
-      zoom: zoom.value,
-      ...(selectedNodeId.value ? { selectedNodeIds: [selectedNodeId.value] } : {}),
-    },
-    graph: {
-      ...graph,
-      nodes: graph.nodes.map((graphNode) => {
-        const node = nodeById(graphNode.id);
-        return { ...graphNode, config: node ? pipelineNodeConfig(node) : {} };
-      }),
-    },
-  };
-}
-
-function persistCurrentPipeline() {
-  if (typeof window === "undefined") return;
-  const snapshot = {
-    version: 1,
-    title: normalizePipelineTitle(pipelineTitle.value),
+    title: pipelineTitle.value,
     view: { panX: panX.value, panY: panY.value, zoom: zoom.value },
-    nodes: nodes.value.map(sanitizePersistedNode),
+    nodes: nodes.value,
     edges: edges.value,
+    selectedNodeId: selectedNodeId.value,
   };
-  try {
-    localStorage.setItem(PIPELINE_STORAGE_KEY, JSON.stringify(snapshot));
-  } catch {
-    clearPersistedPipeline();
-  }
-}
-
-function isValidStoredPipeline(value: unknown): value is LoadedPipeline {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  const candidate = value as Record<string, unknown>;
-  if (candidate.version !== 1) return false;
-  if (typeof candidate.title !== "undefined" && typeof candidate.title !== "string") return false;
-  if (!candidate.view || typeof candidate.view !== "object" || Array.isArray(candidate.view)) return false;
-  const view = candidate.view as Record<string, unknown>;
-  if (typeof view.panX !== "number" || typeof view.panY !== "number" || typeof view.zoom !== "number"
-    || !Number.isFinite(view.panX) || !Number.isFinite(view.panY) || !Number.isFinite(view.zoom)) return false;
-  if (!Array.isArray(candidate.nodes) || !Array.isArray(candidate.edges)) return false;
-  const validNodeKinds = new Set(["source", "fields", "condition", "output"]);
-  return candidate.nodes.every((node) => {
-    if (!node || typeof node !== "object" || Array.isArray(node)) return false;
-    const candidateNode = node as Record<string, unknown>;
-    if (candidateNode.selectedPath !== undefined && typeof candidateNode.selectedPath !== "string") return false;
-    if (candidateNode.selectedFields !== undefined && (!Array.isArray(candidateNode.selectedFields) || !candidateNode.selectedFields.every((field) => typeof field === "string"))) return false;
-    if (candidateNode.conditions !== undefined && !Array.isArray(candidateNode.conditions)) return false;
-    if (candidateNode.filterExpression !== undefined && (!candidateNode.filterExpression || typeof candidateNode.filterExpression !== "object" || Array.isArray(candidateNode.filterExpression))) return false;
-    return typeof candidateNode.id === "string"
-      && typeof candidateNode.kind === "string"
-      && validNodeKinds.has(candidateNode.kind as string)
-      && typeof candidateNode.title === "string"
-      && typeof candidateNode.x === "number"
-      && typeof candidateNode.y === "number"
-      && Number.isFinite(candidateNode.x)
-      && Number.isFinite(candidateNode.y);
-  }) && candidate.edges.every((edge) => {
-    if (!edge || typeof edge !== "object" || Array.isArray(edge)) return false;
-    const candidateEdge = edge as Record<string, unknown>;
-    return typeof candidateEdge.id === "string"
-      && typeof candidateEdge.from === "string"
-      && typeof candidateEdge.to === "string";
-  });
 }
 
 function readPersistedPipeline(): LoadedPipeline | null {
   const raw = readPersistedPipelineRaw();
   if (!raw) return null;
-  try {
-    const parsed = JSON.parse(raw);
-    if (!isValidStoredPipeline(parsed)) {
-      clearPersistedPipeline();
-      return null;
-    }
-    return {
-      title: normalizePipelineTitle(parsed.title),
-      view: {
-        panX: parsed.view.panX,
-        panY: parsed.view.panY,
-        zoom: parsed.view.zoom,
-      },
-      nodes: parsed.nodes,
-      edges: parsed.edges,
-    };
-  } catch {
-    clearPersistedPipeline();
-    return null;
-  }
+  const pipeline = parseStoredPipeline(raw);
+  if (!pipeline) clearPersistedPipeline();
+  return pipeline;
+}
+
+const snapshotWriter = createSnapshotWriter(
+  () => localStorage,
+  PIPELINE_STORAGE_KEY,
+  () => setNotice("Автосохранение не удалось, последние изменения сохраните в файл"),
+);
+
+function persistCurrentPipeline() {
+  if (typeof window === "undefined") return;
+  snapshotWriter.save(createStoredPipeline(currentPipeline()));
 }
 
 function applyLoadedPipeline(pipeline: LoadedPipeline, options: { preserveSelection?: boolean; run?: boolean; noticeMessage?: string } = {}) {
   const { preserveSelection = false, run = true, noticeMessage } = options;
   executionToken += 1;
   nodes.value = pipeline.nodes;
+  forgetRemovedTexts();
+  fullTexts.clear();
   edges.value = pipeline.edges;
   panX.value = pipeline.view.panX;
   panY.value = pipeline.view.panY;
@@ -1351,8 +988,6 @@ function applyLoadedPipeline(pipeline: LoadedPipeline, options: { preserveSelect
   for (const key of Object.keys(analyses)) delete analyses[key];
   clearExecutionResults();
   analysisCache.clear();
-  outputCache.clear();
-  previewCache.clear();
   nextNodeId = Math.max(1, ...pipeline.nodes.map((node) => Number(node.id.match(/(\d+)$/)?.[1] ?? 0))) + 1;
   nextEdgeId = Math.max(1, ...pipeline.edges.map((edge) => Number(edge.id.match(/(\d+)$/)?.[1] ?? 0))) + 1;
   nextConditionId = Math.max(1, ...pipeline.nodes.flatMap((node) => Array.isArray(node.conditions) ? node.conditions.map((condition) => condition.id) : [])) + 1;
@@ -1378,7 +1013,7 @@ function schedulePersist() {
 }
 
 function savePipelineFile() {
-  const blob = new Blob([encodePipelineV2(createPipelineV2(), { pretty: true })], { type: "application/json" });
+  const blob = new Blob([encodePipelineV2(createPipelineV2(currentPipeline()), { pretty: true })], { type: "application/json" });
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
   const stamp = new Date().toISOString().slice(0, 19).replaceAll(":", "-");
@@ -1393,97 +1028,6 @@ function openPipelineFile() {
   if (!pipelineFileInput.value) return;
   pipelineFileInput.value.value = "";
   pipelineFileInput.value.click();
-}
-
-function sourcePathForGraphNode(pipeline: PipelineFileV2, nodeId: string) {
-  const visited = new Set<string>();
-  let current = nodeId;
-  while (!visited.has(current)) {
-    visited.add(current);
-    const incoming = pipeline.graph.connections.find((connection) => connection.to.nodeId === current);
-    if (!incoming) return "";
-    const parent = pipeline.graph.nodes.find((node) => node.id === incoming.from.nodeId);
-    if (!parent) return "";
-    if (parent.type.startsWith("source.")) {
-      return typeof parent.config.arrayPath === "string" ? parent.config.arrayPath : "";
-    }
-    current = parent.id;
-  }
-  return "";
-}
-
-function parsePipelineFile(value: unknown): LoadedPipeline {
-  const rawVersion = value && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>).version
-    : undefined;
-  const pipeline = migratePipelineFile(rawVersion === 2 ? decodePipelineV2(value) : value);
-  const title = typeof (pipeline as { metadata?: { name?: unknown } }).metadata?.name === "string"
-    ? (pipeline as { metadata?: { name?: string } }).metadata?.name
-    : undefined;
-  const importedNodes: FlowNode[] = pipeline.graph.nodes.map((graphNode): FlowNode => {
-    const config = graphNode.config;
-    const kind: NodeKind = graphNode.type.startsWith("source.")
-      ? "source"
-      : graphNode.type === "transform.project"
-        ? "fields"
-        : graphNode.type === "transform.filter"
-          ? "condition"
-          : "output";
-    const imported: FlowNode = {
-      id: graphNode.id,
-      kind,
-      title: typeof config.title === "string" ? config.title : graphNode.type,
-      x: graphNode.position.x,
-      y: graphNode.position.y,
-    };
-    if (kind === "source") {
-      imported.sourceFormat = graphNode.type === "source.csv"
-        ? "csv"
-        : graphNode.type === "source.list" ? "list" : "json";
-      imported.json = typeof config.text === "string" ? config.text : "";
-      imported.csvDelimiter = typeof config.delimiter === "string" ? config.delimiter : ",";
-      imported.selectedPath = typeof config.arrayPath === "string" ? config.arrayPath : "";
-    } else if (kind === "fields") {
-      imported.selectedFields = Array.isArray(config.fields)
-        ? config.fields.filter((field): field is string => typeof field === "string")
-        : [];
-      imported.selectedPath = sourcePathForGraphNode(pipeline, graphNode.id);
-    } else if (kind === "condition") {
-      const expression = normalizeFilterExpression(config.expression);
-      imported.filterExpression = expression ? filterExpressionToUi(expression) : undefined;
-      imported.filterMode = "all";
-      imported.conditions = [];
-    } else {
-      const format = graphNode.type.slice("sink.".length);
-      imported.outputFormat = ["flat", "template", "json", "csv", "xml", "sql"].includes(format)
-        ? format as OutputFormat
-        : "flat";
-      imported.delimiter = typeof config.delimiter === "string" ? config.delimiter : ", ";
-      imported.csvDelimiter = typeof config.csvDelimiter === "string" ? config.csvDelimiter : ",";
-      imported.csvIncludeHeader = config.csvIncludeHeader !== false;
-      imported.csvQuoteAll = config.csvQuoteAll === true;
-      imported.xmlRoot = typeof config.xmlRoot === "string" ? config.xmlRoot : "rows";
-      imported.xmlRow = typeof config.xmlRow === "string" ? config.xmlRow : "row";
-      imported.tableName = typeof config.tableName === "string" ? config.tableName : "result";
-      imported.valueTemplate = typeof config.valueTemplate === "string"
-        ? config.valueTemplate
-        : imported.outputFormat === "template" ? "0x{value}" : "{value}";
-      imported.stripOuterQuotes = config.stripOuterQuotes !== false;
-      imported.output = "";
-      imported.stats = null;
-    }
-    return imported;
-  });
-  return {
-    title,
-    view: { panX: pipeline.view.x, panY: pipeline.view.y, zoom: pipeline.view.zoom },
-    nodes: importedNodes,
-    edges: pipeline.graph.connections.map((connection) => ({
-      id: connection.id,
-      from: connection.from.nodeId,
-      to: connection.to.nodeId,
-    })),
-  };
 }
 
 async function loadPipelineFile(event: Event) {
@@ -1573,7 +1117,7 @@ function renderSurface() {
 
 function scheduleExecute(immediate = false) {
   window.clearTimeout(executeTimer);
-  executeTimer = window.setTimeout(executeGraph, immediate ? 0 : 480);
+  executeTimer = window.setTimeout(executeGraph, immediate ? 0 : editPause(lastRunMs.value));
 }
 
 function applyAnalysisResult(sourceNode: FlowNode, response: AnalyzeResponse) {
@@ -1584,30 +1128,6 @@ function applyAnalysisResult(sourceNode: FlowNode, response: AnalyzeResponse) {
     return;
   }
   analyses[sourceNode.id] = response;
-}
-
-function applyOutputResult(outputNode: FlowNode, response: TransformResponse) {
-  outputNode.error = "";
-  if (!response.ok) {
-    outputNode.output = "";
-    outputNode.stats = null;
-    outputNode.error = response.error.message;
-    return;
-  }
-  outputNode.output = response.output;
-  outputNode.stats = response;
-}
-
-function applyPreviewResult(node: FlowNode, response: TransformResponse) {
-  node.previewError = "";
-  if (!response.ok) {
-    node.preview = "";
-    node.previewStats = null;
-    node.previewError = response.error.message;
-    return;
-  }
-  node.preview = response.output;
-  node.previewStats = response;
 }
 
 function planStats(result: ExecutePlanNodeResult): TransformSuccess {
@@ -1647,8 +1167,8 @@ function applyPlanNodeResult(node: FlowNode, result: ExecutePlanNodeResult | und
     node.error = "";
   } else if (node.kind === "fields" || node.kind === "condition" || node.kind === "source") {
     node.preview = node.kind === "source" && node.sourceFormat === "list"
-      ? listPreviewContent(result.preview)
-      : JSON.stringify(result.preview, null, 2);
+      ? listPreviewContent(result)
+      : previewContent(result);
     node.previewStats = planStats(result);
     node.previewError = "";
   } else {
@@ -1656,7 +1176,9 @@ function applyPlanNodeResult(node: FlowNode, result: ExecutePlanNodeResult | und
   }
 }
 
-async function executeGraph() {
+const executeGraph = createLatestRunner(runGraph);
+
+async function runGraph() {
   if (!client || !runtimeBackend) return;
   const token = ++executionToken;
   const startedAt = performance.now();
@@ -1668,26 +1190,24 @@ async function executeGraph() {
     const sourceNodes = nodes.value.filter((node) => node.kind === "source");
     await Promise.all(
       sourceNodes.map(async (sourceNode) => {
-        const signature = JSON.stringify({
-          data: sourceNode.json ?? "",
-          format: sourceNode.sourceFormat ?? "json",
-          csvDelimiter: sourceNode.csvDelimiter ?? ",",
-        });
+        const data = sourceNode.json ?? "";
+        const settings = JSON.stringify([sourceNode.sourceFormat ?? "json", sourceNode.csvDelimiter ?? ","]);
         const cached = analysisCache.get(sourceNode.id);
-        if (cached?.signature === signature) {
+        if (cached?.data === data && cached.settings === settings) {
           engineVersion.value = cached.engineVersion;
           applyAnalysisResult(sourceNode, cached.response);
           return;
         }
         const reply = await client!.request<AnalyzeResponse>({
           action: "analyze",
-          json: sourceNode.json ?? "",
+          json: data,
           source_format: sourceNode.sourceFormat ?? "json",
           csv_delimiter: sourceNode.csvDelimiter ?? ",",
         });
         if (token !== executionToken) return;
         analysisCache.set(sourceNode.id, {
-          signature,
+          data,
+          settings,
           response: reply.response,
           engineVersion: reply.engineVersion,
         });
@@ -1733,17 +1253,14 @@ async function executeGraph() {
       return;
     }
 
-    const legacyNodes = activeNodes.map((node) => {
-      if (node.kind !== "source") return node;
-      const downstreamFields = nodes.value.find(
-        (candidate) => candidate.kind === "fields"
-          && collectAncestors(candidate.id).some((ancestor) => ancestor.id === node.id),
-      );
-      const fallbackPath = analyses[node.id]?.array_paths[0]?.path ?? "";
-      return { ...node, selectedPath: downstreamFields?.selectedPath ?? fallbackPath };
-    });
-    const request = buildExecutionPlanRequest(toGraphV2(activeNodes, activeEdges), {
-      legacyNodes,
+    const steps = splitBySourcePath(
+      activeNodes,
+      activeEdges,
+      (sourceId) => analyses[sourceId]?.array_paths[0]?.path ?? "",
+    );
+    const request = buildExecutionPlanRequest(toGraphV2(steps.nodes, steps.edges), {
+      legacyNodes: steps.nodes,
+      previewLimit: PREVIEW_ROWS,
     });
     const reply = await runtimeBackend.run(request);
     if (token !== executionToken) return;
@@ -1753,9 +1270,10 @@ async function executeGraph() {
       (count, node) => count + (reply.response.nodes[node.id]?.cached ? 1 : 0),
       0,
     );
+    inputSteps = steps.inputStepByNodeId;
+    Object.assign(executionResults, reply.response.nodes);
     for (const node of activeNodes) {
       const result = reply.response.nodes[node.id];
-      executionResults[node.id] = result;
       applyPlanNodeResult(node, result, reply.response.sink_outputs[node.id]);
     }
     releaseStaleDatasets(datasetRefsFrom(reply.response));
@@ -1812,9 +1330,9 @@ watch(executionSignature, () => {
   clearExecutionResults();
   scheduleExecute();
 });
-watch(persistSignature, () => {
-  schedulePersist();
-});
+// The signatures are cached strings, so moving the canvas compares them without
+// serializing the source data again.
+watch([pipelineTitle, executionSignature, geometrySignature], schedulePersist);
 
 onMounted(async () => {
   const savedTheme = localStorage.getItem("peregon-theme");
@@ -2096,12 +1614,14 @@ onBeforeUnmount(() => {
               </div>
               <div class="node-label-row step-result-label">
                 <span>Результат</span>
-                <small v-if="node.previewStats" class="node-ok">{{ node.previewStats.matched_items }} строк</small>
+                <small v-if="node.previewStats" class="node-ok">{{ node.previewStats.matched_items }} строк{{ previewWindowNote(node) }}</small>
               </div>
               <PlainTextViewer
                 v-if="node.sourceFormat === 'list'"
                 class="node-step-preview"
                 :value="node.preview || (node.previewError ? '' : 'Результат появится здесь')"
+                :partial="Boolean(previewWindowNote(node))"
+                :full-text="fullTextFor(node.id, 'list')"
                 :label="`Результат блока ${node.title}`"
               />
               <JsonCodeEditor
@@ -2110,6 +1630,8 @@ onBeforeUnmount(() => {
                 :model-value="node.preview || (node.previewError ? '' : 'Результат появится здесь')"
                 :highlight-syntax="Boolean(node.preview)"
                 readonly
+                :partial="Boolean(previewWindowNote(node))"
+                :full-text="fullTextFor(node.id)"
                 :label="`Результат блока ${node.title}`"
               />
               <p v-if="node.previewError" class="node-error">{{ node.previewError }}</p>
@@ -2146,13 +1668,15 @@ onBeforeUnmount(() => {
               <div v-else class="node-empty">Подключите источник данных</div>
               <div class="node-label-row step-result-label">
                 <span>Результат</span>
-                <small v-if="node.previewStats" class="node-ok">{{ node.previewStats.matched_items }} строк</small>
+                <small v-if="node.previewStats" class="node-ok">{{ node.previewStats.matched_items }} строк{{ previewWindowNote(node) }}</small>
               </div>
               <JsonCodeEditor
                 class="node-result-output node-step-preview"
                 :model-value="node.preview || (node.previewError ? '' : 'Результат появится здесь')"
                 :highlight-syntax="Boolean(node.preview)"
                 readonly
+                :partial="Boolean(previewWindowNote(node))"
+                :full-text="fullTextFor(node.id)"
                 :label="`Результат блока ${node.title}`"
               />
               <p v-if="node.previewError" class="node-error">{{ node.previewError }}</p>
@@ -2174,7 +1698,7 @@ onBeforeUnmount(() => {
               <div class="node-label-row step-result-label">
                 <span>Результат</span>
                 <small v-if="node.previewStats" class="node-ok">
-                  {{ node.previewStats.matched_items }} прошло · {{ node.previewStats.filtered_out }} отсеяно
+                  {{ node.previewStats.matched_items }} прошло · {{ node.previewStats.filtered_out }} отсеяно{{ previewWindowNote(node) }}
                 </small>
               </div>
               <JsonCodeEditor
@@ -2182,6 +1706,8 @@ onBeforeUnmount(() => {
                 :model-value="node.preview || (node.previewError ? '' : 'Результат появится здесь')"
                 :highlight-syntax="Boolean(node.preview)"
                 readonly
+                :partial="Boolean(previewWindowNote(node))"
+                :full-text="fullTextFor(node.id)"
                 :label="`Результат блока ${node.title}`"
               />
               <p v-if="node.previewError" class="node-error">{{ node.previewError }}</p>
@@ -2317,9 +1843,9 @@ onBeforeUnmount(() => {
                 @keydown.enter.prevent="addFirstContinuation(node)"
               />
             </label>
-            <div v-if="continuationBlocks(node).length" class="continuation-results">
+            <div v-if="searchBlocks(node, continuationQuery).length" class="continuation-results">
               <button
-                v-for="block in continuationBlocks(node)"
+                v-for="block in searchBlocks(node, continuationQuery)"
                 :key="block.key"
                 type="button"
                 :style="{ '--node-color': block.color }"
@@ -2391,6 +1917,8 @@ onBeforeUnmount(() => {
               :language="inspectorInput.language"
               :highlight-syntax="inspectorHighlights(inspectorInput.language)"
               readonly
+              :partial="inspectorInput.truncated"
+              :full-text="fullTextFor(inspectorInput.copyStepId, inspectorInput.language)"
               :label="`Вход блока ${inspectedNode.title}`"
             />
             <div v-else class="node-inspector-empty" :class="{ 'is-error': inspectorInput.error }">
@@ -2406,6 +1934,7 @@ onBeforeUnmount(() => {
               </div>
               <div class="node-inspector-badges">
                 <small v-if="inspectorOutput.itemCount !== undefined">{{ inspectorOutput.itemCount }} строк</small>
+                <small v-if="inspectorOutput.duration" class="is-duration">{{ inspectorOutput.duration }}</small>
                 <small v-if="inspectorOutput.truncated" class="is-truncated">первые {{ inspectorOutput.shownCount ?? 50 }}</small>
                 <button
                   v-if="inspectorOutput.expandNodeId"
@@ -2423,6 +1952,8 @@ onBeforeUnmount(() => {
               :language="inspectorOutput.language"
               :highlight-syntax="inspectorHighlights(inspectorOutput.language)"
               readonly
+              :partial="inspectorOutput.truncated"
+              :full-text="fullTextFor(inspectorOutput.copyStepId, inspectorOutput.language)"
               :label="`Выход блока ${inspectedNode.title}`"
             />
             <div v-else class="node-inspector-empty" :class="{ 'is-error': inspectorOutput.error }">

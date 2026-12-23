@@ -1,16 +1,22 @@
+use super::documents::{self, RowsProblem};
 use super::{
     array_info, format_csv, format_flat, format_json, format_sql, format_template, format_xml,
     matches_filters, matches_value, parse_input, FilterCondition, FilterMode, FilterOperator,
     SourceFormat,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 // План без preview_limit отдаёт превью целиком, как и план от клиента.
 const DEFAULT_PREVIEW_LIMIT: usize = usize::MAX;
+// Sinks are terminal: their definition carries no output port, so the UI reads
+// `sink_outputs` and never a sink's own preview. Now that previews are not
+// truncated, building one would copy the whole dataset for nobody.
+const SINK_PREVIEW_LIMIT: usize = 0;
 const MAX_EXPRESSION_DEPTH: usize = 32;
 const MAX_EXPRESSION_NODES: usize = 256;
 const MAX_FILTER_PATH_SEGMENTS: usize = 64;
@@ -79,8 +85,9 @@ enum PlanStep {
 
 #[derive(Debug, Deserialize)]
 struct SourceConfig {
-    #[serde(alias = "json", alias = "input")]
-    data: String,
+    /// Left out when the client expects the engine to still hold this source.
+    #[serde(default, alias = "json", alias = "input")]
+    data: Option<String>,
     #[serde(default)]
     format: SourceFormat,
     #[serde(default)]
@@ -203,9 +210,14 @@ fn default_value_template() -> String {
     "{value}".to_owned()
 }
 
+/// Rows are immutable once a step has produced them, so the next step, the plan
+/// cache and the dataset store share one allocation instead of copying it.
+type Rows = Rc<[Value]>;
+
 #[derive(Clone)]
 struct NodeState {
-    data: Option<Vec<Value>>,
+    data: Option<Rows>,
+    data_bytes: usize,
     schema: Option<Value>,
 }
 
@@ -274,6 +286,25 @@ impl PlanCache {
 
 thread_local! {
     static EXECUTION_CACHE: RefCell<PlanCache> = RefCell::new(PlanCache::default());
+    /// Parsed sources of the latest plan. They live outside the bounded cache:
+    /// a source larger than that budget is the most expensive one to parse again,
+    /// and derived steps must not push it out.
+    static SOURCES: RefCell<HashMap<String, StepOutcome>> = RefCell::new(HashMap::new());
+}
+
+/// Forgets sources the plan no longer reads, before their replacements are parsed.
+fn retain_sources(plan: &ExecutionPlan) {
+    let current: HashSet<String> = plan
+        .steps
+        .iter()
+        .filter(|step| matches!(step, PlanStep::Source { .. }))
+        .filter_map(|step| step.cache_identity(plan.preview_limit))
+        .collect();
+    SOURCES.with(|sources| {
+        sources
+            .borrow_mut()
+            .retain(|identity, _| current.contains(identity));
+    });
 }
 
 pub(crate) fn execute(plan: ExecutionPlan) -> Value {
@@ -290,6 +321,7 @@ pub(crate) fn execute(plan: ExecutionPlan) -> Value {
         });
     }
 
+    retain_sources(&plan);
     let preview_limit = plan.preview_limit;
     let mut states: HashMap<String, NodeState> = HashMap::new();
     let mut nodes = Map::new();
@@ -311,13 +343,16 @@ pub(crate) fn execute(plan: ExecutionPlan) -> Value {
                 node_id,
                 NodeState {
                     data: None,
+                    data_bytes: 0,
                     schema: None,
                 },
             );
             continue;
         }
 
-        let outcome = execute_step_cached(&step, &states, preview_limit);
+        let started = super::clock::now_ms();
+        let mut outcome = execute_step_cached(&step, &states, preview_limit);
+        set_duration(&mut outcome.response, super::clock::elapsed_ms(started));
         if let Some(output) = outcome.sink_output {
             sink_outputs.insert(node_id.clone(), Value::String(output));
         }
@@ -328,12 +363,15 @@ pub(crate) fn execute(plan: ExecutionPlan) -> Value {
             node_id.clone(),
             NodeState {
                 data: outcome.data,
+                data_bytes: outcome.data_bytes,
                 schema: outcome.schema,
             },
         );
+        add_preview_text(&mut outcome.response);
         nodes.insert(node_id, outcome.response);
     }
 
+    documents::clear();
     json!({
         "ok": diagnostics.is_empty(),
         "nodes": nodes,
@@ -345,7 +383,9 @@ pub(crate) fn execute(plan: ExecutionPlan) -> Value {
 #[derive(Clone)]
 struct StepOutcome {
     ok: bool,
-    data: Option<Vec<Value>>,
+    data: Option<Rows>,
+    /// Estimated JSON size of `data`, measured once by the step that produced it.
+    data_bytes: usize,
     schema: Option<Value>,
     response: Value,
     diagnostics: Vec<Value>,
@@ -357,12 +397,15 @@ fn execute_step_cached(
     states: &HashMap<String, NodeState>,
     preview_limit: usize,
 ) -> StepOutcome {
-    let cache_identity = step.cache_key().and_then(|cache_key| {
-        (cache_key.len() <= MAX_CACHE_KEY_LENGTH)
-            .then(|| format!("{}\0{cache_key}\0{preview_limit}", step.node_id()))
-    });
+    let is_source = matches!(step, PlanStep::Source { .. });
+    let cache_identity = step.cache_identity(preview_limit);
     if let Some(identity) = cache_identity.as_deref() {
-        if let Some(mut hit) = EXECUTION_CACHE.with(|cache| cache.borrow_mut().get(identity)) {
+        let hit = if is_source {
+            SOURCES.with(|sources| sources.borrow().get(identity).cloned())
+        } else {
+            EXECUTION_CACHE.with(|cache| cache.borrow_mut().get(identity))
+        };
+        if let Some(mut hit) = hit {
             set_cached(&mut hit.response, true);
             refresh_dataset(&mut hit);
             return hit;
@@ -373,7 +416,11 @@ fn execute_step_cached(
     set_cached(&mut outcome.response, false);
     if outcome.ok {
         if let Some(identity) = cache_identity {
-            EXECUTION_CACHE.with(|cache| cache.borrow_mut().insert(identity, outcome.clone()));
+            if is_source {
+                SOURCES.with(|sources| sources.borrow_mut().insert(identity, outcome.clone()));
+            } else {
+                EXECUTION_CACHE.with(|cache| cache.borrow_mut().insert(identity, outcome.clone()));
+            }
         }
     }
     outcome
@@ -385,38 +432,69 @@ fn set_cached(response: &mut Value, cached: bool) {
     }
 }
 
+/// Written for the reply only: the cache would otherwise keep the rows twice.
+fn add_preview_text(response: &mut Value) {
+    let Some(rows) = response.get("preview").and_then(Value::as_array) else {
+        return;
+    };
+    let text = super::datasets::rows_text(rows);
+    if let Some(object) = response.as_object_mut() {
+        object.insert("preview_text".to_owned(), Value::String(text));
+    }
+}
+
+/// Records what producing this node cost during this run. A cache hit therefore
+/// reports the lookup, not the original computation, which `cached` already marks.
+fn set_duration(response: &mut Value, duration_ms: f64) {
+    let Some(stats) = response.get_mut("stats").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let measured = serde_json::Number::from_f64(duration_ms).unwrap_or_else(|| 0.into());
+    stats.insert("duration_ms".to_owned(), Value::Number(measured));
+}
+
 /// Keeps a cache hit's dataset reference resolvable. The store evicts
 /// independently of the plan cache, so a still-resident dataset is only
 /// touched, and an evicted one is registered again from the retained data.
 fn refresh_dataset(outcome: &mut StepOutcome) {
-    let Some(data) = outcome.data.as_deref() else {
+    let Some(data) = outcome.data.as_ref() else {
         return;
     };
-    let resident = outcome
+    let previous_id = outcome
         .response
         .get("dataset")
         .and_then(|dataset| dataset.get("dataset_id"))
-        .and_then(Value::as_str)
-        .is_some_and(super::datasets::retain);
-    if resident {
+        .and_then(Value::as_str);
+    if previous_id.is_some_and(super::datasets::retain) {
         return;
     }
-    let dataset = super::datasets::register("records", data).unwrap_or(Value::Null);
+    let dataset = super::datasets::register("records", data, outcome.data_bytes, previous_id)
+        .unwrap_or(Value::Null);
     if let Some(object) = outcome.response.as_object_mut() {
         object.insert("dataset".to_owned(), dataset);
     }
 }
 
+fn json_bytes<T: Serialize + ?Sized>(value: &T) -> usize {
+    serde_json::to_vec(value).map(|bytes| bytes.len()).unwrap_or(0)
+}
+
 fn approximate_outcome_bytes(outcome: &StepOutcome) -> usize {
-    serde_json::to_vec(&outcome.response)
-        .map(|value| value.len())
-        .unwrap_or(0)
-        + outcome
-            .data
-            .as_ref()
-            .and_then(|value| serde_json::to_vec(value).ok())
-            .map(|value| value.len())
-            .unwrap_or(0)
+    // `response.preview` holds the very rows already counted through `data`
+    // whenever the plan asks for an unbounded preview. Charging the cache for
+    // both halved the effective MAX_CACHE_BYTES budget, so measure the rows
+    // once and let the rest of the response account for itself.
+    let response_bytes = match outcome.response.as_object() {
+        Some(fields) => fields
+            .iter()
+            .filter(|(name, _)| name.as_str() != "preview")
+            .map(|(name, value)| name.len() + json_bytes(value))
+            .sum(),
+        None => json_bytes(&outcome.response),
+    };
+
+    response_bytes
+        + outcome.data_bytes
         + outcome.sink_output.as_ref().map(String::len).unwrap_or(0)
 }
 
@@ -446,7 +524,7 @@ fn execute_step(
             input,
             config,
             ..
-        } => with_parent(node_id, input, states, |data, schema| {
+        } => with_parent(node_id, input, states, |data, _, schema| {
             execute_filter(node_id, data, schema, config, preview_limit)
         }),
         PlanStep::Project {
@@ -454,7 +532,7 @@ fn execute_step(
             input,
             config,
             ..
-        } => with_parent(node_id, input, states, |data, schema| {
+        } => with_parent(node_id, input, states, |data, _, schema| {
             execute_project(node_id, data, schema, config, preview_limit)
         }),
         PlanStep::Sink {
@@ -462,8 +540,8 @@ fn execute_step(
             input,
             config,
             ..
-        } => with_parent(node_id, input, states, |data, schema| {
-            execute_sink(node_id, data, schema, config, preview_limit)
+        } => with_parent(node_id, input, states, |data, data_bytes, schema| {
+            execute_sink(node_id, data, data_bytes, schema, config)
         }),
     }
 }
@@ -475,7 +553,7 @@ fn with_parent<F>(
     run: F,
 ) -> StepOutcome
 where
-    F: FnOnce(&[Value], &Value) -> StepOutcome,
+    F: FnOnce(&Rows, usize, &Value) -> StepOutcome,
 {
     let Some(input) = input else {
         return failed(
@@ -492,7 +570,7 @@ where
             "Родительский узел отсутствует или расположен позже в плане",
         );
     };
-    let Some(data) = parent.data.as_deref() else {
+    let Some(data) = parent.data.as_ref() else {
         return failed(
             node_id,
             "upstream_failed",
@@ -506,52 +584,59 @@ where
             "Предыдущий шаг не вернул схему данных",
         );
     };
-    run(data, schema)
+    run(data, parent.data_bytes, schema)
 }
 
 fn execute_source(node_id: &str, config: &SourceConfig, preview_limit: usize) -> StepOutcome {
-    let parsed = match parse_input(&config.data, config.format, &config.csv_delimiter) {
-        Ok(value) => value,
-        Err(problem) => {
+    let Some(text) = config.data.as_deref() else {
+        return failed(
+            node_id,
+            "source_not_retained",
+            "Исходные данные уже выгружены из памяти, запустите граф ещё раз",
+        );
+    };
+    let taken = documents::take_rows(text, config.format, &config.csv_delimiter, &config.path);
+    let rows = match taken {
+        Some(rows) => rows,
+        None => match parse_input(text, config.format, &config.csv_delimiter) {
+            Ok(mut parsed) => documents::rows_at(&mut parsed, &config.path),
+            Err(problem) => {
+                return failed(
+                    node_id,
+                    "invalid_source",
+                    &format!(
+                        "Некорректные исходные данные: {} ({}:{})",
+                        problem.message, problem.line, problem.column
+                    ),
+                )
+            }
+        },
+    };
+    let items = match rows {
+        Ok(items) => items,
+        Err(RowsProblem::PathNotFound) => {
             return failed(
                 node_id,
-                "invalid_source",
-                &format!(
-                    "Некорректные исходные данные: {} ({}:{})",
-                    problem.message, problem.line, problem.column
-                ),
+                "path_not_found",
+                "Выбранный путь источника больше не существует",
+            )
+        }
+        Err(RowsProblem::NotRecords) => {
+            return failed(
+                node_id,
+                "source_not_records",
+                "Источник должен возвращать массив записей",
             )
         }
     };
-    let selected = if config.path.is_empty() {
-        &parsed
-    } else {
-        match parsed.pointer(&config.path) {
-            Some(value) => value,
-            None => {
-                return failed(
-                    node_id,
-                    "path_not_found",
-                    "Выбранный путь источника больше не существует",
-                )
-            }
-        }
-    };
-    let Value::Array(items) = selected else {
-        return failed(
-            node_id,
-            "source_not_records",
-            "Источник должен возвращать массив записей",
-        );
-    };
-    let output_schema = schema(items);
+    let output_schema = schema(&items);
+    let item_count = items.len();
     success(
-        items.clone(),
+        items.into(),
         None,
         Some(output_schema),
         preview_limit,
-        json!({"input_items": 0, "output_items": items.len(), "filtered_out": 0, "skipped_items": 0}),
-        None,
+        json!({"input_items": 0, "output_items": item_count, "filtered_out": 0, "skipped_items": 0}),
     )
 }
 
@@ -563,12 +648,12 @@ fn execute_filter(
     preview_limit: usize,
 ) -> StepOutcome {
     let available = schema_field_set(input_schema);
+    let mut compiled = None;
     if let Some(expression) = &config.expression {
         let mut nodes = 0usize;
-        if let Err(problem) =
-            validate_expression(expression, &available, "config.expression", 1, &mut nodes)
-        {
-            return failed_expression(node_id, problem, input_schema.clone());
+        match compile_expression(expression, &available, "config.expression", 1, &mut nodes) {
+            Ok(expression) => compiled = Some(expression),
+            Err(problem) => return failed_expression(node_id, problem, input_schema.clone()),
         }
     } else {
         let missing: Vec<&str> = config
@@ -594,7 +679,13 @@ fn execute_filter(
     let mut filtered_out = 0usize;
     let skipped_items = 0usize;
     for item in input {
-        if config.matches(item) {
+        let matched = match &compiled {
+            Some(expression) => expression.matches(item),
+            None => item
+                .as_object()
+                .is_some_and(|object| matches_filters(object, &config.filters, config.filter_mode)),
+        };
+        if matched {
             output.push(item.clone());
         } else {
             filtered_out += 1;
@@ -607,12 +698,11 @@ fn execute_filter(
         "skipped_items": skipped_items,
     });
     success(
-        output,
+        output.into(),
         Some(input_schema.clone()),
         Some(input_schema.clone()),
         preview_limit,
         stats,
-        None,
     )
 }
 
@@ -622,13 +712,29 @@ struct ExpressionProblem {
     path: String,
 }
 
-fn validate_expression(
-    expression: &FilterExpression,
+/// A validated expression whose paths are already parsed, so checking a row does
+/// not parse them again.
+enum CompiledExpression<'a> {
+    Condition {
+        path: Vec<FilterPathSegment>,
+        quantifier: FilterQuantifier,
+        operator: FilterOperator,
+        expected: &'a str,
+    },
+    Group {
+        operator: FilterGroupOperator,
+        children: Vec<CompiledExpression<'a>>,
+    },
+    Not(Box<CompiledExpression<'a>>),
+}
+
+fn compile_expression<'a>(
+    expression: &'a FilterExpression,
     available: &HashSet<&str>,
     path: &str,
     depth: usize,
     nodes: &mut usize,
-) -> Result<(), ExpressionProblem> {
+) -> Result<CompiledExpression<'a>, ExpressionProblem> {
     if depth > MAX_EXPRESSION_DEPTH {
         return Err(ExpressionProblem {
             code: "expression_too_deep",
@@ -648,7 +754,12 @@ fn validate_expression(
     }
 
     match expression {
-        FilterExpression::Condition { field, .. } => {
+        FilterExpression::Condition {
+            field,
+            quantifier,
+            operator,
+            value,
+        } => {
             let segments = parse_filter_path(field).map_err(|message| ExpressionProblem {
                 code: "invalid_filter_path",
                 message,
@@ -666,8 +777,14 @@ fn validate_expression(
                     path: format!("{path}.field"),
                 });
             }
+            Ok(CompiledExpression::Condition {
+                path: segments,
+                quantifier: *quantifier,
+                operator: *operator,
+                expected: value,
+            })
         }
-        FilterExpression::Group { children, .. } => {
+        FilterExpression::Group { operator, children } => {
             if children.is_empty() {
                 return Err(ExpressionProblem {
                     code: "expression_group_empty",
@@ -675,48 +792,45 @@ fn validate_expression(
                     path: format!("{path}.children"),
                 });
             }
-            for (index, child) in children.iter().enumerate() {
-                validate_expression(
-                    child,
-                    available,
-                    &format!("{path}.children[{index}]"),
-                    depth + 1,
-                    nodes,
-                )?;
-            }
+            let children = children
+                .iter()
+                .enumerate()
+                .map(|(index, child)| {
+                    compile_expression(
+                        child,
+                        available,
+                        &format!("{path}.children[{index}]"),
+                        depth + 1,
+                        nodes,
+                    )
+                })
+                .collect::<Result<_, _>>()?;
+            Ok(CompiledExpression::Group {
+                operator: *operator,
+                children,
+            })
         }
         FilterExpression::Not { child } => {
-            validate_expression(child, available, &format!("{path}.child"), depth + 1, nodes)?;
-        }
-    }
-    Ok(())
-}
-
-impl FilterConfig {
-    fn matches(&self, item: &Value) -> bool {
-        match &self.expression {
-            Some(expression) => expression.matches(item),
-            None => item
-                .as_object()
-                .is_some_and(|object| matches_filters(object, &self.filters, self.filter_mode)),
+            compile_expression(child, available, &format!("{path}.child"), depth + 1, nodes)
+                .map(|child| CompiledExpression::Not(Box::new(child)))
         }
     }
 }
 
-impl FilterExpression {
+impl CompiledExpression<'_> {
     fn matches(&self, item: &Value) -> bool {
         match self {
             Self::Condition {
-                field,
+                path,
                 quantifier,
                 operator,
-                value,
-            } => matches_path_condition(item, field, *quantifier, *operator, value),
+                expected,
+            } => matches_path_condition(item, path, *quantifier, *operator, expected),
             Self::Group { operator, children } => match operator {
                 FilterGroupOperator::And => children.iter().all(|child| child.matches(item)),
                 FilterGroupOperator::Or => children.iter().any(|child| child.matches(item)),
             },
-            Self::Not { child } => !child.matches(item),
+            Self::Not(child) => !child.matches(item),
         }
     }
 }
@@ -849,15 +963,12 @@ fn resolve_filter_path<'a>(
 
 fn matches_path_condition(
     item: &Value,
-    path: &str,
+    path: &[FilterPathSegment],
     quantifier: FilterQuantifier,
     operator: FilterOperator,
     expected: &str,
 ) -> bool {
-    let Ok(segments) = parse_filter_path(path) else {
-        return false;
-    };
-    let Some(values) = resolve_filter_path(item, &segments) else {
+    let Some(values) = resolve_filter_path(item, path) else {
         return false;
     };
     match quantifier {
@@ -924,21 +1035,20 @@ fn execute_project(
     });
     let output_schema = project_schema(input_schema, &config.fields);
     success(
-        output,
+        output.into(),
         Some(input_schema.clone()),
         Some(output_schema),
         preview_limit,
         stats,
-        None,
     )
 }
 
 fn execute_sink(
     node_id: &str,
-    input: &[Value],
+    input: &Rows,
+    input_bytes: usize,
     input_schema: &Value,
     config: &SinkConfig,
-    preview_limit: usize,
 ) -> StepOutcome {
     let available = schema_field_set(input_schema);
     let fields: Vec<String> = if config.fields.is_empty() {
@@ -1008,18 +1118,40 @@ fn execute_sink(
         "empty_values": empty_values,
         "values": values,
     });
-    success(
-        input.to_vec(),
+    finished(
+        Rc::clone(input),
+        input_bytes,
         Some(input_schema.clone()),
         None,
-        preview_limit,
+        SINK_PREVIEW_LIMIT,
         stats,
         Some(output),
     )
 }
 
+/// Finishes a step that produced new rows.
 fn success(
-    data: Vec<Value>,
+    data: Rows,
+    input_schema: Option<Value>,
+    output_schema: Option<Value>,
+    preview_limit: usize,
+    stats: Value,
+) -> StepOutcome {
+    let data_bytes = super::datasets::approximate_bytes(&data);
+    finished(
+        data,
+        data_bytes,
+        input_schema,
+        output_schema,
+        preview_limit,
+        stats,
+        None,
+    )
+}
+
+fn finished(
+    data: Rows,
+    data_bytes: usize,
     input_schema: Option<Value>,
     output_schema: Option<Value>,
     preview_limit: usize,
@@ -1031,7 +1163,7 @@ fn success(
         .clone()
         .or_else(|| input_schema.clone())
         .unwrap_or_else(|| json!({"kind": "records", "fields": []}));
-    let dataset = super::datasets::register("records", &data);
+    let dataset = super::datasets::register("records", &data, data_bytes, None);
     let response = json!({
         "ok": true,
         "preview": preview,
@@ -1046,6 +1178,7 @@ fn success(
     StepOutcome {
         ok: true,
         data: Some(data),
+        data_bytes,
         schema: Some(execution_schema),
         response,
         diagnostics: Vec::new(),
@@ -1067,6 +1200,7 @@ fn failed_with_input(
     StepOutcome {
         ok: false,
         data: None,
+        data_bytes: 0,
         schema: None,
         response: failure_node(issue.clone(), input_schema),
         diagnostics: vec![issue],
@@ -1089,6 +1223,7 @@ fn failed_expression(
     StepOutcome {
         ok: false,
         data: None,
+        data_bytes: 0,
         schema: None,
         response: failure_node(issue.clone(), Some(input_schema)),
         diagnostics: vec![issue],
@@ -1106,7 +1241,7 @@ fn failure_node(issue: Value, input_schema: Option<Value>) -> Value {
         "input_schema": input_schema,
         "output_schema": null,
         "schema": null,
-        "stats": {"input_items": 0, "output_items": 0, "filtered_out": 0, "skipped_items": 0},
+        "stats": {"input_items": 0, "output_items": 0, "filtered_out": 0, "skipped_items": 0, "duration_ms": 0},
         "diagnostics": [issue],
     })
 }
@@ -1187,6 +1322,12 @@ impl PlanStep {
             | Self::Sink { cache_key, .. } => cache_key.as_deref(),
         }
     }
+
+    fn cache_identity(&self, preview_limit: usize) -> Option<String> {
+        self.cache_key()
+            .filter(|cache_key| cache_key.len() <= MAX_CACHE_KEY_LENGTH)
+            .map(|cache_key| format!("{}\0{cache_key}\0{preview_limit}", self.node_id()))
+    }
 }
 
 #[cfg(test)]
@@ -1195,6 +1336,32 @@ mod tests {
 
     fn clear_cache() {
         EXECUTION_CACHE.with(|cache| cache.borrow_mut().clear());
+        SOURCES.with(|sources| sources.borrow_mut().clear());
+    }
+
+    fn source_plan(data: Option<&str>, key: &str) -> Value {
+        let mut config = json!({"format": "json"});
+        if let Some(data) = data {
+            config["data"] = json!(data);
+        }
+        json!({
+            "version": 1,
+            "preview_limit": 0,
+            "steps": [{"node_id": "source", "node_type": "source", "cache_key": key, "config": config}]
+        })
+    }
+
+    /// A source with one row of the given size and a filter that keeps it.
+    fn kept_row(payload: usize, filter_key: &str) -> Value {
+        let data = json!([{ "payload": "x".repeat(payload) }]).to_string();
+        json!({
+            "version": 1,
+            "preview_limit": 4294967295u32,
+            "steps": [
+                {"node_id":"source","node_type":"source","config":{"data":data,"format":"json"}},
+                {"node_id":"filter","node_type":"filter","cache_key":filter_key,"input":{"node_id":"source"},"config":{"filters":[]}}
+            ]
+        })
     }
 
     fn run(value: Value) -> Value {
@@ -1516,18 +1683,22 @@ mod tests {
     #[test]
     fn preview_is_unbounded_beyond_the_former_hard_cap() {
         let rows: Vec<Value> = (0..250).map(|index| json!({"id": index.to_string()})).collect();
-        let result = run(json!({
-            "version": 1,
-            "steps": [
-                {"node_id":"source","node_type":"source","config":{"data":json!(rows).to_string(),"format":"json","path":""}}
-            ]
-        }));
-        assert_eq!(result["ok"], true);
-        assert_eq!(
-            result["nodes"]["source"]["preview"].as_array().unwrap().len(),
-            250
-        );
-        assert_eq!(result["nodes"]["source"]["preview_truncated"], false);
+        let source = json!({"node_id":"source","node_type":"source","config":{"data":json!(rows).to_string(),"format":"json","path":""}});
+
+        // Both the omitted-field default and the sentinel the client actually
+        // sends: u32::MAX, the widest window a 32-bit usize can carry.
+        for plan in [
+            json!({"version": 1, "steps": [source]}),
+            json!({"version": 1, "preview_limit": 4294967295u32, "steps": [source]}),
+        ] {
+            let result = run(plan);
+            assert_eq!(result["ok"], true);
+            assert_eq!(
+                result["nodes"]["source"]["preview"].as_array().unwrap().len(),
+                250
+            );
+            assert_eq!(result["nodes"]["source"]["preview_truncated"], false);
+        }
     }
 
     #[test]
@@ -1655,10 +1826,6 @@ mod tests {
         let dataset = &result["nodes"]["source"]["dataset"];
         assert_eq!(dataset["kind"], "records");
         let source_id = dataset["dataset_id"].as_str().unwrap();
-        assert_eq!(
-            source_id,
-            format!("ds-{}", dataset["content_hash"].as_str().unwrap())
-        );
         assert_ne!(
             source_id,
             result["nodes"]["filter"]["dataset"]["dataset_id"]
@@ -1677,6 +1844,36 @@ mod tests {
         assert_eq!(preview["total_items"], 2);
         assert_eq!(preview["items"].as_array().unwrap().len(), 2);
         assert_eq!(preview["items"][0]["id"], "A1");
+    }
+
+    #[test]
+    fn every_node_reports_its_own_execution_time() {
+        clear_cache();
+        let result = run(json!({
+            "version": 1,
+            "steps": [
+                source(),
+                {"node_id":"filter","node_type":"filter","input":{"node_id":"source"},"config":{"filters":[{"field":"state","operator":"equal","value":"1"}]}},
+                {"node_id":"bad-project","node_type":"project","input":{"node_id":"filter"},"config":{"fields":["removed"]}}
+            ]
+        }));
+        for node_id in ["source", "filter", "bad-project"] {
+            let duration = &result["nodes"][node_id]["stats"]["duration_ms"];
+            assert!(
+                duration.as_f64().is_some_and(|value| value >= 0.0),
+                "node {node_id} reported {duration}"
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_node_id_failure_still_carries_a_duration() {
+        let result = run(json!({
+            "version": 1,
+            "steps": [source(), source()]
+        }));
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["nodes"]["source"]["stats"]["duration_ms"], 0);
     }
 
     #[test]
@@ -1783,38 +1980,76 @@ mod tests {
     }
 
     #[test]
+    fn a_sink_reports_its_output_without_copying_the_dataset_into_a_preview() {
+        let result = run(json!({
+            "version": 1,
+            "preview_limit": 4294967295u32,
+            "steps": [
+                source(),
+                {"node_id":"sink","node_type":"sink","input":{"node_id":"source"},"config":{"format":"csv","csv_delimiter":";"}}
+            ]
+        }));
+        assert_eq!(result["ok"], true);
+        // Terminal node: the UI reads sink_outputs, so the preview stays empty
+        // no matter how wide the plan's preview window is.
+        assert_eq!(result["nodes"]["sink"]["preview"], json!([]));
+        assert_eq!(result["nodes"]["sink"]["stats"]["output_items"], 2);
+        assert_eq!(
+            result["sink_outputs"]["sink"],
+            "id;name;state\nA1;Москва;1\nB2;Белгород;0"
+        );
+        // Upstream previews are untouched by the sink's own suppression.
+        assert_eq!(result["nodes"]["source"]["preview"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn an_unbounded_preview_does_not_charge_the_cache_twice_for_the_same_rows() {
+        clear_cache();
+        // Half of MAX_CACHE_BYTES: cacheable when the rows are counted once,
+        // rejected as oversize when `preview` and `data` are both charged.
+        let build = || kept_row(MAX_CACHE_BYTES / 2, "half-budget");
+        assert_eq!(run(build())["nodes"]["filter"]["cached"], false);
+        assert_eq!(run(build())["nodes"]["filter"]["cached"], true);
+    }
+
+    #[test]
     fn cache_evicts_lru_entries_and_skips_oversize_values() {
         clear_cache();
         for index in 0..=MAX_CACHE_ENTRIES {
-            let result = run(json!({
-                "version":1,
-                "preview_limit":0,
-                "steps":[cached(source(), &format!("eviction-{index}"))]
-            }));
-            assert_eq!(result["nodes"]["source"]["cached"], false);
+            let result = run(kept_row(1, &format!("eviction-{index}")));
+            assert_eq!(result["nodes"]["filter"]["cached"], false);
         }
-        let evicted = run(json!({
-            "version":1,
-            "preview_limit":0,
-            "steps":[cached(source(), "eviction-0")]
-        }));
-        assert_eq!(evicted["nodes"]["source"]["cached"], false);
+        let evicted = run(kept_row(1, "eviction-0"));
+        assert_eq!(evicted["nodes"]["filter"]["cached"], false);
 
         clear_cache();
-        let large_data = json!([{"payload":"x".repeat(MAX_CACHE_BYTES + 1)}]).to_string();
-        let build_large = || {
-            json!({
-                "version":1,
-                "preview_limit":0,
-                "steps":[{
-                    "node_id":"large-source",
-                    "node_type":"source",
-                    "cache_key":"oversize",
-                    "config":{"data":large_data,"format":"json"}
-                }]
-            })
-        };
-        assert_eq!(run(build_large())["nodes"]["large-source"]["cached"], false);
-        assert_eq!(run(build_large())["nodes"]["large-source"]["cached"], false);
+        let build_large = || kept_row(MAX_CACHE_BYTES + 1, "oversize");
+        assert_eq!(run(build_large())["nodes"]["filter"]["cached"], false);
+        assert_eq!(run(build_large())["nodes"]["filter"]["cached"], false);
+    }
+
+    #[test]
+    fn a_source_of_any_size_is_parsed_once_while_the_plan_reads_it() {
+        clear_cache();
+        let large = json!([{ "payload": "x".repeat(MAX_CACHE_BYTES + 1) }]).to_string();
+        let first = run(source_plan(Some(&large), "large"));
+        assert_eq!(first["nodes"]["source"]["cached"], false);
+        let second = run(source_plan(Some(&large), "large"));
+        assert_eq!(second["nodes"]["source"]["cached"], true);
+        // Its text does not have to be sent again either.
+        let third = run(source_plan(None, "large"));
+        assert_eq!(third["nodes"]["source"]["cached"], true);
+        assert_eq!(third["nodes"]["source"]["stats"]["output_items"], 1);
+    }
+
+    #[test]
+    fn a_source_the_plan_stopped_reading_is_forgotten() {
+        clear_cache();
+        run(source_plan(Some("[{\"id\":1}]"), "old"));
+        run(source_plan(Some("[{\"id\":2}]"), "new"));
+        SOURCES.with(|sources| assert_eq!(sources.borrow().len(), 1));
+        let result = run(source_plan(None, "old"));
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["diagnostics"][0]["code"], "source_not_retained");
     }
 }

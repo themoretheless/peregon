@@ -137,8 +137,13 @@ export interface RuntimeStats {
 }
 
 export interface RuntimePreview {
-  /** A bounded sample only; complete data remains in the runtime dataset store. */
+  /**
+   * Bounded only when the caller asked for a bound; complete data remains in
+   * the runtime dataset store either way.
+   */
   items: JsonValue[];
+  /** `items` as pretty JSON; keeps digits that a JavaScript number cannot hold. */
+  text?: string;
   totalItems: number;
   truncated: boolean;
 }
@@ -146,7 +151,6 @@ export interface RuntimePreview {
 export interface RuntimeDatasetRef {
   datasetId: string;
   kind: RuntimeValueKind;
-  contentHash: string;
   /** Backend that owns the dataset; a ref is only valid inside that backend. */
   backendId: string;
   /** Backend instance (worker lifetime) the dataset belongs to. */

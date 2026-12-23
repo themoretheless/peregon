@@ -25,9 +25,14 @@ and output transformations into JSON, CSV, XML, SQL, or plain-text lists.
 
 ## Local development
 
-Requires Node.js 22+, Rust 1.96, and `wasm-pack`.
+Requires Node.js 22.19+, Rust 1.96 with the `wasm32-unknown-unknown` target,
+`wasm-pack`, and `wasm-bindgen-cli` 0.2.125. The build does not download the CLI,
+and its version must match the `wasm-bindgen` pin in `wasm/Cargo.toml` exactly.
 
 ```bash
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.125 --locked
+cargo fetch --manifest-path wasm/Cargo.toml --locked
 npm install
 npm run dev
 ```
@@ -39,9 +44,14 @@ Run the complete test suite with:
 npm test
 ```
 
+`npm run test:browser` opens the Pages build in an installed Chrome; set
+`PEREGON_CHROME` to use another Chromium binary. `npm run bench:engine` measures
+the engine.
+
 ## GitHub Pages
 
 Deployment runs automatically from the `main` branch through GitHub Actions.
+The complete test suite must pass first; it also runs on every pull request.
 In the repository settings, select
 **Settings → Pages → Source → GitHub Actions**.
 
@@ -65,7 +75,9 @@ npm run build:pages
   [`packages/syntax-engine/README.md`](packages/syntax-engine/README.md);
 - `wasm/` — Rust engine for data analysis and transformation;
 - `worker/` — minimal Cloudflare Worker that serves the SPA;
-- `tests/` — production-build smoke tests.
+- `src/flow/` — canvas model, block catalog, saved files, and per-branch source
+  arrays, kept free of the DOM so tests can cover them;
+- `tests/` — unit tests, production-build checks, and a browser smoke test.
 
 The architecture boundary between the current Rust/WASM runtime and an
 optional future DuckDB backend is documented in

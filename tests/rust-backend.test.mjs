@@ -33,7 +33,7 @@ const planRequest = {
   },
 };
 
-const stats = { input_items: 2, output_items: 2, filtered_out: 0, skipped_items: 0 };
+const stats = { input_items: 2, output_items: 2, filtered_out: 0, skipped_items: 0, duration_ms: 4.5 };
 
 const wireResponse = {
   ok: true,
@@ -43,7 +43,7 @@ const wireResponse = {
       cached: false,
       preview: [{ id: "A1" }],
       preview_truncated: true,
-      dataset: { dataset_id: "ds-abc", kind: "records", content_hash: "abc" },
+      dataset: { dataset_id: "ds-abc", kind: "records" },
       schema: { kind: "records", fields: [{ name: "id", kind: "string", present: 2 }] },
       input_schema: null,
       output_schema: { kind: "records", fields: [{ name: "id", kind: "string", present: 2 }] },
@@ -55,7 +55,7 @@ const wireResponse = {
       cached: true,
       preview: [{ id: "A1" }],
       preview_truncated: false,
-      dataset: { dataset_id: "ds-abc", kind: "records", content_hash: "abc" },
+      dataset: { dataset_id: "ds-abc", kind: "records" },
       schema: null,
       input_schema: { kind: "records", fields: [{ name: "id", kind: "string", present: 2 }] },
       output_schema: null,
@@ -113,7 +113,6 @@ test("execute converts wire results into contract node results with session-scop
   assert.deepEqual(source.outputs[0].dataset, {
     datasetId: "ds-abc",
     kind: "records",
-    contentHash: "abc",
     backendId: "rust-wasm",
     sessionId: backend.sessionId,
   });
@@ -128,11 +127,28 @@ test("execute converts wire results into contract node results with session-scop
     truncated: true,
   });
   assert.equal(source.stats.cacheHit, false);
+  assert.equal(source.stats.durationMs, 4.5);
 
   assert.equal(sink.status, "cached");
   assert.equal(sink.stats.cacheHit, true);
   const textOutput = sink.outputs.find((output) => output.portId === "output");
   assert.deepEqual(textOutput.preview, { items: ["id\nA1"], totalItems: 1, truncated: false });
+});
+
+test("execute defaults duration to zero when the engine omits it", async () => {
+  const legacy = {
+    ...wireResponse,
+    nodes: {
+      ...wireResponse.nodes,
+      source: {
+        ...wireResponse.nodes.source,
+        stats: { input_items: 2, output_items: 2, filtered_out: 0, skipped_items: 0 },
+      },
+    },
+  };
+  const backend = new RustWasmBackend(createFakeClient(() => legacy));
+  const [source] = await collect(backend.execute(planRequest));
+  assert.equal(source.stats.durationMs, 0);
 });
 
 test("execute marks failed and missing nodes", async () => {
@@ -178,21 +194,24 @@ test("preview resolves own refs and rejects foreign ones", async () => {
     assert.equal(request.action, "preview_dataset");
     assert.equal(request.dataset_id, "ds-abc");
     assert.equal(request.limit, 500);
+    assert.equal(request.offset, 100);
     return {
       ok: true,
       dataset_id: "ds-abc",
       kind: "records",
-      content_hash: "abc",
       items: [{ id: "A1" }, { id: "B2" }],
+      text: "[A1, B2]",
       total_items: 2,
       truncated: false,
     };
   });
   const backend = new RustWasmBackend(client);
-  const ref = backend.datasetRef({ dataset_id: "ds-abc", kind: "records", content_hash: "abc" });
+  const ref = backend.datasetRef({ dataset_id: "ds-abc", kind: "records" });
 
-  const sample = await backend.preview(ref, 500);
-  assert.deepEqual(sample, { items: [{ id: "A1" }, { id: "B2" }], totalItems: 2, truncated: false });
+  const sample = await backend.preview(ref, 500, 100);
+  assert.deepEqual(sample, {
+    items: [{ id: "A1" }, { id: "B2" }], text: "[A1, B2]", totalItems: 2, truncated: false,
+  });
 
   await assert.rejects(() => backend.preview({ ...ref, backendId: "duckdb-wasm" }, 10));
   await assert.rejects(() => backend.preview({ ...ref, sessionId: "another-session" }, 10));
@@ -204,7 +223,7 @@ test("preview surfaces engine errors for evicted datasets", async () => {
     ok: false,
     error: { message: "выгружены из памяти", line: 0, column: 0 },
   })));
-  const ref = backend.datasetRef({ dataset_id: "ds-gone", kind: "records", content_hash: "gone" });
+  const ref = backend.datasetRef({ dataset_id: "ds-gone", kind: "records" });
   await assert.rejects(() => backend.preview(ref, 10), /выгружены из памяти/u);
 });
 
@@ -212,7 +231,6 @@ test("stale selection keeps datasets the next run still references", () => {
   const ref = (datasetId) => ({
     datasetId,
     kind: "records",
-    contentHash: datasetId.slice(3),
     backendId: "rust-wasm",
     sessionId: "s1",
   });
@@ -232,12 +250,11 @@ test("stale selection releases a shared dataset id once and only when unused", (
   const ref = (datasetId) => ({
     datasetId,
     kind: "records",
-    contentHash: "same",
     backendId: "rust-wasm",
     sessionId: "s1",
   });
 
-  // Two nodes with identical output share one content-addressed id.
+  // Two nodes that share rows share one id.
   assert.deepEqual(
     selectStaleDatasets([ref("ds-shared"), ref("ds-shared")], []).map((r) => r.datasetId),
     ["ds-shared"],
@@ -252,7 +269,7 @@ test("release sends only this session's refs and skips empty requests", async ()
     return { ok: true, released: 1 };
   });
   const backend = new RustWasmBackend(client);
-  const own = backend.datasetRef({ dataset_id: "ds-abc", kind: "records", content_hash: "abc" });
+  const own = backend.datasetRef({ dataset_id: "ds-abc", kind: "records" });
   const foreign = { ...own, datasetId: "ds-x", sessionId: "another-session" };
 
   await backend.release([own, foreign]);
@@ -260,4 +277,38 @@ test("release sends only this session's refs and skips empty requests", async ()
 
   await backend.release([foreign]);
   assert.equal(client.requests.length, 1);
+});
+
+test("a source the engine holds is not sent again", async () => {
+  const client = createFakeClient(() => wireResponse);
+  const backend = new RustWasmBackend(client);
+  await backend.run(planRequest);
+  await backend.run(planRequest);
+
+  const [first, second] = client.requests.map((request) => request.plan.steps[0]);
+  assert.equal(first.config.data, "[]");
+  assert.deepEqual(second, { ...first, config: { format: "json", path: "", csv_delimiter: "," } });
+  // The caller's plan keeps its text, and other steps are sent as they are.
+  assert.equal(planRequest.plan.steps[0].config.data, "[]");
+  assert.deepEqual(client.requests[1].plan.steps[1], planRequest.plan.steps[1]);
+
+  const edited = structuredClone(planRequest);
+  edited.plan.steps[0].cache_key = "edited";
+  await backend.run(edited);
+  assert.equal(client.requests[2].plan.steps[0].config.data, "[]");
+});
+
+test("a source the engine lost is sent again within the same run", async () => {
+  let restarted = false;
+  const client = createFakeClient((request) => {
+    if (!restarted || request.plan.steps[0].config.data !== undefined) return wireResponse;
+    return { ok: false, nodes: {}, sink_outputs: {}, diagnostics: [{ severity: "error", code: "source_not_retained", message: "" }] };
+  });
+  const backend = new RustWasmBackend(client);
+  await backend.run(planRequest);
+  restarted = true;
+  const reply = await backend.run(planRequest);
+  assert.equal(reply.response.ok, true);
+  assert.equal(client.requests.length, 3);
+  assert.equal(client.requests[2], planRequest);
 });
