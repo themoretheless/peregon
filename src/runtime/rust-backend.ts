@@ -1,4 +1,6 @@
 import type {
+  DatasetTextFormat,
+  DatasetTextResponse,
   EngineRequest,
   PreviewDatasetResponse,
   ReleaseDatasetsResponse,
@@ -200,6 +202,18 @@ export class RustWasmBackend implements RuntimeBackend {
       totalItems: reply.response.total_items,
       truncated: reply.response.truncated,
     };
+  }
+
+  /** Every row of a dataset as text, with numbers written digit for digit. */
+  async text(ref: RuntimeDatasetRef, format: DatasetTextFormat): Promise<string> {
+    this.assertOwnRef(ref);
+    const reply = await this.client.request<DatasetTextResponse>({
+      action: "dataset_text",
+      dataset_id: ref.datasetId,
+      format,
+    });
+    if (!reply.response.ok) throw new Error(reply.response.error.message);
+    return reply.response.text;
   }
 
   async release(refs: readonly RuntimeDatasetRef[]): Promise<void> {

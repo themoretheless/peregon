@@ -272,13 +272,54 @@ test("a bounded preview changes what is shown, never what is computed", () => {
   assert.equal(page.truncated, false);
 });
 
-// Known defects of the current engine. The assertions state the wanted result.
-test("json output keeps the chosen field order", { todo: "fields come out alphabetically" }, () => {
-  const written = run(json('[{"z":1,"id":2,"a":3}]'), sink("json", { fields: ["z", "id", "a"] })).output;
-  assert.deepEqual(Object.keys(JSON.parse(written)[0]), ["z", "id", "a"]);
+test("fields keep the chosen order, or the order of the source", () => {
+  const data = json('[{"z":1,"id":{"y":1,"b":2}},{"a":3,"z":4}]');
+  const keys = (output) => Object.keys(JSON.parse(output)[0]);
+  assert.deepEqual(keys(run(data, sink("json", { fields: ["id", "a", "z"] })).output), ["id", "a", "z"]);
+  assert.deepEqual(Object.keys(run(data, project("id", "a", "z")).rows[0]), ["id", "a", "z"]);
+  assert.deepEqual(Object.keys(run(data).rows[0]), ["z", "id"]);
+  assert.equal(run(data, sink("csv")).output, 'z,id,a\n1,"{""y"":1,""b"":2}",\n4,,3');
+  assert.equal(run(csv("b,a\n1,2"), sink("csv")).output, "b,a\n1,2");
 });
 
-test("integers beyond 64 bits keep their digits", { todo: "they are rounded to a float" }, () => {
-  const written = run(json('[{"v":123456789012345678901234567890}]'), sink("csv")).output;
-  assert.equal(written, "v\n123456789012345678901234567890");
+test("the default array does not depend on the order of the document", () => {
+  const paths = (text) => JSON.parse(process_request(JSON.stringify({ action: "analyze", json: text })))
+    .array_paths.map(({ path }) => path);
+  assert.deepEqual(paths('{"b":[],"a":{"d":[],"c":[]}}'), ["/a/c", "/a/d", "/b"]);
+});
+
+test("numbers are written the way the source wrote them", () => {
+  const numbers = ["123456789012345678901234567890", "-123456789012345678901234567890", "1.50", "0.1000000000000000055"];
+  const data = json(`[${numbers.map((number) => `{"v":${number}}`).join(",")}]`);
+  assert.equal(run(data, sink("csv")).output, ["v", ...numbers].join("\n"));
+  assert.equal(run(csv(["v", ...numbers].join("\n")), sink("csv")).output, ["v", ...numbers].join("\n"));
+});
+
+test("integers of any length are compared exactly", () => {
+  const data = json(`[{"v":123456789012345678901234567890},{"v":123456789012345678901234567891},
+    {"v":-123456789012345678901234567890},{"v":18446744073709551615},{"v":-0},{"v":2.5}]`);
+  const matching = (operator, value) =>
+    run(data, filter(where("v", operator, value)), sink("csv", { csvIncludeHeader: false })).output;
+  assert.equal(matching("equal", "123456789012345678901234567890"), "123456789012345678901234567890");
+  assert.equal(matching("greater_than", "123456789012345678901234567890"), "123456789012345678901234567891");
+  assert.equal(matching("less_than", "-5"), "-123456789012345678901234567890");
+  assert.equal(matching("greater_or_equal", "18446744073709551615").split("\n").length, 3);
+  assert.equal(matching("equal", "0"), "0");
+  assert.equal(matching("equal", "2.50"), "2.5");
+});
+
+test("a document parsed by analysis gives the plan the same result", () => {
+  const text = '{"a":[{"v":1}],"b":[{"v":2}]}';
+  const graph = [json(text, "/b"), sink("csv")];
+  const plain = run(...graph).output;
+  process_request(JSON.stringify({ action: "analyze", json: text }));
+  assert.equal(run(...graph).output, plain);
+  assert.equal(plain, "v\n2");
+});
+
+test("the text of a dataset holds every row digit for digit", () => {
+  const { response } = run(json('[{"v":12345678901234567890123},{"v":[]}]'));
+  const { dataset_id } = Object.values(response.nodes)[0].dataset;
+  const text = (format) => JSON.parse(process_request(JSON.stringify({ action: "dataset_text", dataset_id, format }))).text;
+  assert.equal(text("json"), '[\n  {\n    "v": 12345678901234567890123\n  },\n  {\n    "v": []\n  }\n]');
 });

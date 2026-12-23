@@ -53,6 +53,11 @@ export type EngineRequest =
       limit?: number;
     }
   | {
+      action: "dataset_text";
+      dataset_id: string;
+      format?: DatasetTextFormat;
+    }
+  | {
       action: "release_datasets";
       dataset_ids: string[];
     }
@@ -168,6 +173,14 @@ export interface PreviewDatasetSuccess {
   truncated: boolean;
 }
 
+/** Pretty JSON, or one value per line the way a plain list is shown. */
+export type DatasetTextFormat = "json" | "lines";
+
+export interface DatasetTextSuccess {
+  ok: true;
+  text: string;
+}
+
 export interface ReleaseDatasetsSuccess {
   ok: true;
   released: number;
@@ -180,6 +193,7 @@ export interface EngineFailure {
 
 export type AnalyzeResponse = AnalyzeSuccess | EngineFailure;
 export type PreviewDatasetResponse = PreviewDatasetSuccess | EngineFailure;
+export type DatasetTextResponse = DatasetTextSuccess | EngineFailure;
 export type ReleaseDatasetsResponse = ReleaseDatasetsSuccess | EngineFailure;
 export type FilterPreviewResponse = FilterPreviewSuccess | EngineFailure;
 export type TransformResponse = TransformSuccess | EngineFailure;

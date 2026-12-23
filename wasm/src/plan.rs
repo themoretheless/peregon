@@ -1,3 +1,4 @@
+use super::documents::{self, RowsProblem};
 use super::{
     array_info, format_csv, format_flat, format_json, format_sql, format_template, format_xml,
     matches_filters, matches_value, parse_input, FilterCondition, FilterMode, FilterOperator,
@@ -369,6 +370,7 @@ pub(crate) fn execute(plan: ExecutionPlan) -> Value {
         nodes.insert(node_id, outcome.response);
     }
 
+    documents::clear();
     json!({
         "ok": diagnostics.is_empty(),
         "nodes": nodes,
@@ -581,41 +583,40 @@ fn execute_source(node_id: &str, config: &SourceConfig, preview_limit: usize) ->
             "Исходные данные уже выгружены из памяти, запустите граф ещё раз",
         );
     };
-    let mut parsed = match parse_input(text, config.format, &config.csv_delimiter) {
-        Ok(value) => value,
-        Err(problem) => {
+    let taken = documents::take_rows(text, config.format, &config.csv_delimiter, &config.path);
+    let rows = match taken {
+        Some(rows) => rows,
+        None => match parse_input(text, config.format, &config.csv_delimiter) {
+            Ok(mut parsed) => documents::rows_at(&mut parsed, &config.path),
+            Err(problem) => {
+                return failed(
+                    node_id,
+                    "invalid_source",
+                    &format!(
+                        "Некорректные исходные данные: {} ({}:{})",
+                        problem.message, problem.line, problem.column
+                    ),
+                )
+            }
+        },
+    };
+    let items = match rows {
+        Ok(items) => items,
+        Err(RowsProblem::PathNotFound) => {
             return failed(
                 node_id,
-                "invalid_source",
-                &format!(
-                    "Некорректные исходные данные: {} ({}:{})",
-                    problem.message, problem.line, problem.column
-                ),
+                "path_not_found",
+                "Выбранный путь источника больше не существует",
+            )
+        }
+        Err(RowsProblem::NotRecords) => {
+            return failed(
+                node_id,
+                "source_not_records",
+                "Источник должен возвращать массив записей",
             )
         }
     };
-    let selected = if config.path.is_empty() {
-        &mut parsed
-    } else {
-        match parsed.pointer_mut(&config.path) {
-            Some(value) => value,
-            None => {
-                return failed(
-                    node_id,
-                    "path_not_found",
-                    "Выбранный путь источника больше не существует",
-                )
-            }
-        }
-    };
-    let Value::Array(items) = selected else {
-        return failed(
-            node_id,
-            "source_not_records",
-            "Источник должен возвращать массив записей",
-        );
-    };
-    let items = std::mem::take(items);
     let output_schema = schema(&items);
     let item_count = items.len();
     success(

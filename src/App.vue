@@ -101,6 +101,8 @@ interface InspectorPane {
   shownCount?: number;
   /** Node whose retained dataset can be loaded beyond the inline preview. */
   expandNodeId?: string;
+  /** Step whose whole text the pane copies. */
+  copyStepId?: string;
   /** Pre-formatted execution time of the node that produced this pane. */
   duration?: string;
   error?: string;
@@ -313,6 +315,24 @@ function expandableNodeId(nodeId: string | undefined): string | undefined {
   return result?.ok && result.dataset && paneTruncationFor(nodeId, result).truncated ? nodeId : undefined;
 }
 
+const fullTexts = new Map<string, () => Promise<string>>();
+
+/** Copies every row of a step from the engine, whatever part of it is shown. */
+function fullTextFor(stepId: string | undefined, language = "json") {
+  if (!stepId || !executionResults[stepId]?.dataset) return undefined;
+  // One function per step, so that a new render does not look like a change.
+  const key = `${language}:${stepId}`;
+  const known = fullTexts.get(key);
+  if (known) return known;
+  const load = async () => {
+    const dataset = executionResults[stepId]?.dataset;
+    if (!dataset || !runtimeBackend) throw new Error("Данные блока недоступны");
+    return runtimeBackend.text(runtimeBackend.datasetRef(dataset), language === "list" ? "lines" : "json");
+  };
+  fullTexts.set(key, load);
+  return load;
+}
+
 /** Tells on a card that its preview shows only the beginning. */
 function previewWindowNote(node: FlowNode) {
   return (node.previewStats?.matched_items ?? 0) > PREVIEW_ROWS ? ` · первые ${PREVIEW_ROWS}` : "";
@@ -411,6 +431,7 @@ function inspectorInputFor(node: FlowNode): InspectorPane {
     itemCount: ownResult?.stats.input_items ?? upstreamResult?.stats.output_items,
     ...truncation,
     expandNodeId: expandableNodeId(upstreamStepId),
+    copyStepId: upstreamStepId,
     error: resultError(upstreamResult),
   };
 }
@@ -439,6 +460,7 @@ function inspectorOutputFor(node: FlowNode): InspectorPane {
     itemCount: result?.stats.output_items,
     ...paneTruncationFor(node.id, result),
     expandNodeId: expandableNodeId(node.id),
+    copyStepId: node.id,
     duration: result?.ok ? formatNodeDuration(result.stats.duration_ms) : undefined,
     error,
   };
@@ -945,6 +967,7 @@ function applyLoadedPipeline(pipeline: LoadedPipeline, options: { preserveSelect
   executionToken += 1;
   nodes.value = pipeline.nodes;
   forgetRemovedTexts();
+  fullTexts.clear();
   edges.value = pipeline.edges;
   panX.value = pipeline.view.panX;
   panY.value = pipeline.view.panY;
@@ -1590,6 +1613,7 @@ onBeforeUnmount(() => {
                 class="node-step-preview"
                 :value="node.preview || (node.previewError ? '' : 'Результат появится здесь')"
                 :partial="Boolean(previewWindowNote(node))"
+                :full-text="fullTextFor(node.id, 'list')"
                 :label="`Результат блока ${node.title}`"
               />
               <JsonCodeEditor
@@ -1599,6 +1623,7 @@ onBeforeUnmount(() => {
                 :highlight-syntax="Boolean(node.preview)"
                 readonly
                 :partial="Boolean(previewWindowNote(node))"
+                :full-text="fullTextFor(node.id)"
                 :label="`Результат блока ${node.title}`"
               />
               <p v-if="node.previewError" class="node-error">{{ node.previewError }}</p>
@@ -1643,6 +1668,7 @@ onBeforeUnmount(() => {
                 :highlight-syntax="Boolean(node.preview)"
                 readonly
                 :partial="Boolean(previewWindowNote(node))"
+                :full-text="fullTextFor(node.id)"
                 :label="`Результат блока ${node.title}`"
               />
               <p v-if="node.previewError" class="node-error">{{ node.previewError }}</p>
@@ -1673,6 +1699,7 @@ onBeforeUnmount(() => {
                 :highlight-syntax="Boolean(node.preview)"
                 readonly
                 :partial="Boolean(previewWindowNote(node))"
+                :full-text="fullTextFor(node.id)"
                 :label="`Результат блока ${node.title}`"
               />
               <p v-if="node.previewError" class="node-error">{{ node.previewError }}</p>
@@ -1883,6 +1910,7 @@ onBeforeUnmount(() => {
               :highlight-syntax="inspectorHighlights(inspectorInput.language)"
               readonly
               :partial="inspectorInput.truncated"
+              :full-text="fullTextFor(inspectorInput.copyStepId, inspectorInput.language)"
               :label="`Вход блока ${inspectedNode.title}`"
             />
             <div v-else class="node-inspector-empty" :class="{ 'is-error': inspectorInput.error }">
@@ -1917,6 +1945,7 @@ onBeforeUnmount(() => {
               :highlight-syntax="inspectorHighlights(inspectorOutput.language)"
               readonly
               :partial="inspectorOutput.truncated"
+              :full-text="fullTextFor(inspectorOutput.copyStepId, inspectorOutput.language)"
               :label="`Выход блока ${inspectedNode.title}`"
             />
             <div v-else class="node-inspector-empty" :class="{ 'is-error': inspectorOutput.error }">

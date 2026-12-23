@@ -6,6 +6,7 @@
 //! simply loses preview availability and is re-registered on the next execution
 //! of the producing step.
 
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -17,6 +18,16 @@ const MAX_DATASET_ENTRIES: usize = 64;
 // The interface receives only the first rows of a node and reads the rest from
 // here, so a dataset the app accepts as a source has to fit.
 const MAX_DATASET_BYTES: usize = 64 * 1024 * 1024;
+
+/// How `text` writes the rows out.
+#[derive(Debug, Deserialize, Clone, Copy, Default)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TextFormat {
+    #[default]
+    Json,
+    /// One `value` per line, the way a plain list is shown.
+    Lines,
+}
 
 struct StoredDataset {
     kind: &'static str,
@@ -44,7 +55,7 @@ pub(crate) fn approximate_bytes(items: &[Value]) -> usize {
 fn value_bytes(value: &Value) -> usize {
     match value {
         Value::Null | Value::Bool(_) => 5,
-        Value::Number(_) => 8,
+        Value::Number(number) => number.as_str().len(),
         Value::String(text) => text.len() + 2,
         Value::Array(items) => approximate_bytes(items) + 2,
         Value::Object(fields) => fields
@@ -139,14 +150,7 @@ pub(crate) fn preview(dataset_id: &str, offset: usize, limit: Option<usize>) -> 
     DATASETS.with(|datasets| {
         let mut store = datasets.borrow_mut();
         let Some(entry) = store.entries.get(dataset_id) else {
-            return json!({
-                "ok": false,
-                "error": {
-                    "message": "Данные этого блока уже выгружены из памяти, запустите граф ещё раз",
-                    "line": 0,
-                    "column": 0,
-                },
-            });
+            return not_resident();
         };
         let items: Vec<Value> = entry.items.iter().skip(offset).take(limit).cloned().collect();
         let response = json!({
@@ -159,6 +163,38 @@ pub(crate) fn preview(dataset_id: &str, offset: usize, limit: Option<usize>) -> 
         });
         touch(&mut store, dataset_id);
         response
+    })
+}
+
+fn not_resident() -> Value {
+    json!({
+        "ok": false,
+        "error": {
+            "message": "Данные этого блока уже выгружены из памяти, запустите граф ещё раз",
+            "line": 0,
+            "column": 0,
+        },
+    })
+}
+
+/// Writes out every row, so that copying does not depend on what is on screen.
+pub(crate) fn text(dataset_id: &str, format: TextFormat) -> Value {
+    DATASETS.with(|datasets| {
+        let mut store = datasets.borrow_mut();
+        let Some(entry) = store.entries.get(dataset_id) else {
+            return not_resident();
+        };
+        let text = match format {
+            TextFormat::Json => serde_json::to_string_pretty(&entry.items[..]).unwrap_or_default(),
+            TextFormat::Lines => entry
+                .items
+                .iter()
+                .filter_map(|item| item.get("value").unwrap_or(item).as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        };
+        touch(&mut store, dataset_id);
+        json!({ "ok": true, "text": text })
     })
 }
 

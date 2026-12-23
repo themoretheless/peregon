@@ -89,16 +89,20 @@ async function checkLargeSource(page) {
   await card("condition-2").getByRole("button", { name: "Показать вход и выход" }).click();
   const pane = page.locator(".node-inspector-pane").nth(1);
   await pane.getByText("первые 100", { exact: true }).waitFor({ timeout: TIMEOUT });
-  await pane.getByRole("button", { name: "Копировать показанное" }).waitFor({ timeout: TIMEOUT });
+  const wanted = Array.from({ length: 2_500 }, (_, index) => 2_500 + index);
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+  await pane.getByRole("button", { name: "Копировать всё" }).click();
+  await pane.getByRole("button", { name: "Скопировано" }).waitFor({ timeout: TIMEOUT });
+  const copied = JSON.parse(await page.evaluate(() => navigator.clipboard.readText()));
+  assert.deepEqual(copied.map((row) => row.id), wanted, "copying does not depend on the shown rows");
   for (const shown of ["первые 1100", "первые 2100"]) {
     await pane.getByRole("button", { name: "Показать больше" }).click();
     await pane.getByText(shown, { exact: true }).waitFor({ timeout: TIMEOUT });
   }
   await pane.getByRole("button", { name: "Показать больше" }).click();
   await pane.locator(".is-truncated").waitFor({ state: "detached", timeout: TIMEOUT });
-  await pane.getByRole("button", { name: "Копировать всё" }).waitFor({ timeout: TIMEOUT });
   const rows = JSON.parse(await pane.locator('[aria-label^="Выход блока"]').textContent());
-  assert.deepEqual(rows.map((row) => row.id), Array.from({ length: 2_500 }, (_, index) => 2_500 + index));
+  assert.deepEqual(rows.map((row) => row.id), wanted);
 
   // Editing only the filter reuses the source the worker holds.
   await card("condition-2").getByLabel("Значение условия").fill("4990");
